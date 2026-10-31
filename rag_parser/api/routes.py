@@ -113,6 +113,7 @@ def _result_to_response(
                 sequence=chunk.sequence,
                 text=chunk.text,
                 token_count=chunk.token_count,
+                text_for_embedding=chunk.text_for_embedding,
                 metadata=chunk.metadata,
             )
             for chunk in architectural_chunks

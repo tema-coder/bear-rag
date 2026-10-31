@@ -275,7 +275,12 @@ class TestParse:
         assert tables
         for chunk in tables:
             if chunk["breadcrumb"]:
-                assert chunk["text"].startswith(f"[{chunk['breadcrumb']}] ")
+                # raw Markdown в `text`, крошка — только в `text_for_embedding`
+                assert chunk["text"].startswith("|")
+                assert not chunk["text"].startswith("[")
+                assert chunk["text_for_embedding"].startswith(
+                    f"[{chunk['breadcrumb']}] "
+                )
                 assert "|" not in chunk["text_for_embedding"]
 
     def test_table_under_subsection_breadcrumb(self, client, tmp_path):

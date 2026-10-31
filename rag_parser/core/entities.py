@@ -74,9 +74,17 @@ class ParsedDocument:
 class Chunk:
     """Постоянная сущность чанка (сохраняется в PostgreSQL/Qdrant).
 
-    ``text`` — ТОЛЬКО обогащённый текст для эмбеддинга (маппится из
-    внутреннего ``Chunk.text_for_embedding``). Raw-текст сюда НЕ
-    кладётся и в metadata НЕ дублируется.
+    Два текстовых представления (ADR-003, A.2 ТЗ):
+
+    * ``text`` — **исходное** представление: абзац как он был в документе
+      либо Markdown-таблица. Маппится из внутреннего ``Chunk.text``;
+    * ``text_for_embedding`` — **обогащённое** представление: breadcrumb +
+      natural language для таблиц (``None``, если обогащения нет).
+      Маппится из внутреннего ``Chunk.text_for_embedding`` без отката на
+      raw — правило потребителя: ``chunk.text_for_embedding or chunk.text``.
+
+    ``token_count`` считается по ``text`` (raw), а не по обогащённому
+    представлению.
 
     ``metadata`` содержит ключи для Parent-Child retrieval:
       * ``block_type`` — ``"text"``/``"table"`` (новая конвенция BEAR);
@@ -92,8 +100,9 @@ class Chunk:
     document_id: UUID
     document_version: int
     sequence: int
-    text: str  # Сюда маппим internal_chunk.text_for_embedding
+    text: str  # Исходное представление (internal_chunk.text)
     token_count: int
+    text_for_embedding: Optional[str] = None  # internal_chunk.text_for_embedding
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 

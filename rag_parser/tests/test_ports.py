@@ -1,0 +1,247 @@
+"""Тесты портов векторного контура (``rag_parser/core/ports.py``).
+
+Проверяют контракт Приложения A.1 ТЗ ``embedding-qdrant-mvp``:
+* модуль импортируется без тяжёлых зависимостей (subprocess-проверка);
+* ``RetrievalFilters`` не создаётся без ``session_id`` (RISK-6);
+* DTO неизменяемы;
+* ``EmbeddingProvider.embed_query`` по умолчанию делегирует в ``embed``;
+* все ABC не инстанцируются.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from dataclasses import MISSING, FrozenInstanceError, fields
+from pathlib import Path
+from typing import Sequence
+from uuid import UUID, uuid4
+
+import pytest
+
+from rag_parser.core import ports
+from rag_parser.core.ports import (
+    EmbeddingProvider,
+    IndexStats,
+    ModelInfo,
+    Reranker,
+    RetrievalFilters,
+    SearchHit,
+    SparseEncoder,
+    SparseVector,
+    VectorPoint,
+    VectorStore,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+HEAVY_MODULES = ("torch", "transformers", "qdrant_client", "numpy")
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+
+
+class _DenseProvider(EmbeddingProvider):
+    """Минимальный провайдер: ``embed_query`` не переопределён."""
+
+    @property
+    def dimension(self) -> int:
+        return 3
+
+    def embed(self, text: str) -> list[float]:
+        return [float(len(text)), 0.5, 1.0]
+
+    def embed_batch(self, texts: Sequence[str]) -> list[list[float]]:
+        return [self.embed(text) for text in texts]
+
+    def info(self) -> ModelInfo:
+        return ModelInfo(
+            role="dense",
+            provider="test",
+            model_name="dummy",
+            revision=None,
+            dimension=3,
+            device="cpu",
+            dtype="float32",
+            max_tokens=None,
+            loaded=True,
+        )
+
+
+def _sparse() -> SparseVector:
+    return SparseVector(indices=(1, 2), values=(0.5, 0.25))
+
+
+def _model_info() -> ModelInfo:
+    return ModelInfo(
+        role="sparse",
+        provider="test",
+        model_name="dummy",
+        revision="main",
+        dimension=None,
+        device="cpu",
+        dtype="float32",
+        max_tokens=8192,
+        loaded=False,
+    )
+
+
+def _vector_point() -> VectorPoint:
+    return VectorPoint(
+        id=uuid4(),
+        dense=(0.1, 0.2),
+        sparse=_sparse(),
+        payload={"session_id": "s-1"},
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Импорт без тяжёлых зависимостей
+# --------------------------------------------------------------------------- #
+
+
+def test_ports_import_is_dependency_free() -> None:
+    """Импорт модуля в чистом процессе не тянет torch/transformers/qdrant/numpy."""
+    checker = (
+        "import sys\n"
+        "import rag_parser.core.ports as p\n"
+        f"heavy = [m for m in {list(HEAVY_MODULES)!r} if m in sys.modules]\n"
+        "assert not heavy, heavy\n"
+        "assert p.EmbeddingProvider is not None\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", checker],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    for module in HEAVY_MODULES:
+        assert module not in result.stderr
+
+
+def test_public_names_exported() -> None:
+    """``__all__`` содержит все публичные контракты и не более."""
+    assert set(ports.__all__) == {
+        "SparseVector",
+        "ModelInfo",
+        "RetrievalFilters",
+        "VectorPoint",
+        "SearchHit",
+        "IndexStats",
+        "EmbeddingProvider",
+        "SparseEncoder",
+        "Reranker",
+        "VectorStore",
+    }
+    for name in ports.__all__:
+        assert hasattr(ports, name), name
+
+
+# --------------------------------------------------------------------------- #
+# RetrievalFilters: session_id обязателен
+# --------------------------------------------------------------------------- #
+
+
+def test_filters_require_session_id() -> None:
+    """``RetrievalFilters()`` без session_id — TypeError (RISK-6)."""
+    with pytest.raises(TypeError):
+        RetrievalFilters()  # type: ignore[call-arg]
+
+
+def test_filters_session_id_has_no_default() -> None:
+    """У поля ``session_id`` нет значения по умолчанию."""
+    session_id_field = next(f for f in fields(RetrievalFilters) if f.name == "session_id")
+    assert session_id_field.default is MISSING
+    assert session_id_field.default_factory is MISSING
+
+
+def test_filters_defaults_are_immutable_friendly() -> None:
+    """Остальные поля по умолчанию пустые/None, block_types — пустой tuple."""
+    filters = RetrievalFilters(session_id="s-1")
+    assert filters.tenant_id is None
+    assert filters.space_id is None
+    assert filters.document_id is None
+    assert filters.document_version is None
+    assert filters.block_types == ()
+
+
+# --------------------------------------------------------------------------- #
+# DTO frozen
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("obj_factory", "attr", "value"),
+    [
+        (_sparse, "indices", (3,)),
+        (_model_info, "provider", "other"),
+        (_vector_point, "dense", (9.0,)),
+    ],
+)
+def test_dto_frozen(obj_factory, attr: str, value: object) -> None:
+    """Присваивание в frozen DTO — FrozenInstanceError."""
+    obj = obj_factory()
+    with pytest.raises(FrozenInstanceError):
+        setattr(obj, attr, value)
+
+
+def test_all_dtos_are_frozen() -> None:
+    """Все шесть DTO помечены frozen=True."""
+    for cls in (SparseVector, ModelInfo, RetrievalFilters, VectorPoint, SearchHit, IndexStats):
+        assert cls.__dataclass_params__.frozen, cls.__name__
+
+
+def test_search_hit_optional_scores_default_none() -> None:
+    """Опциональные скоры ``SearchHit`` по умолчанию None."""
+    hit = SearchHit(chunk_id="c-1", score=0.9, payload={})
+    assert hit.dense_score is None
+    assert hit.sparse_score is None
+    assert hit.rrf_score is None
+    assert hit.rerank_score is None
+
+
+# --------------------------------------------------------------------------- #
+# EmbeddingProvider.embed_query
+# --------------------------------------------------------------------------- #
+
+
+def test_embed_query_default_delegates() -> None:
+    """Без переопределения ``embed_query`` возвращает результат ``embed``."""
+    provider = _DenseProvider()
+    assert provider.embed_query("текст") == provider.embed("текст") == [5.0, 0.5, 1.0]
+
+
+def test_embed_query_is_concrete_on_abc() -> None:
+    """``embed_query`` — конкретный метод ABC, а не abstractmethod."""
+    assert not getattr(EmbeddingProvider.embed_query, "__isabstractmethod__", False)
+
+
+# --------------------------------------------------------------------------- #
+# ABC не инстанцируются
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("abc_cls", [EmbeddingProvider, SparseEncoder, Reranker, VectorStore])
+def test_abcs_not_instantiable(abc_cls) -> None:
+    """Все четыре порта — ABC, инстанцирование запрещено."""
+    with pytest.raises(TypeError):
+        abc_cls()  # type: ignore[abstract]
+
+
+def test_vector_store_methods_require_filters() -> None:
+    """Сигнатуры VectorStore принимают RetrievalFilters (контракт A.1)."""
+    for method_name in ("delete", "search", "search_hybrid", "stats"):
+        method = getattr(VectorStore, method_name)
+        annotations = getattr(method, "__annotations__", {})
+        assert "filters" in annotations, method_name
+
+
+def test_vector_point_dense_is_tuple_of_float() -> None:
+    """``VectorPoint.dense`` в контракте — tuple[float, ...]."""
+    point = _vector_point()
+    assert isinstance(point.id, UUID)
+    assert isinstance(point.dense, tuple)
+    assert isinstance(point.sparse, SparseVector)
+    assert isinstance(point.payload, dict)

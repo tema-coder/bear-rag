@@ -45,30 +45,36 @@ def map_internal_to_architectural_chunk(
 ) -> ArchitecturalChunk:
     """Внутренний чанк -> архитектурный ``Chunk`` (BEAR).
 
-    * ``text`` — ``internal_chunk.text_for_embedding`` (обогащённый с
-      breadcrumb текст для эмбеддинга). Raw-текст в metadata НЕ
-      сохраняем. Если ``text_for_embedding`` пуст (чанк без breadcrumb —
-      гибридный чанкер ставит ``None``), откатываемся на
-      ``internal_chunk.text``: текст параграфа сам по себе уже пригоден
-      для эмбеддинга, а пустой архитектурный чанк нарушал бы контракт
-      ``chunk.text не пустой`` (Шаг 7).
+    Два текстовых представления (ADR-003, A.2 ТЗ):
+
+    * ``text`` — ``internal_chunk.text`` (исходное представление: абзац /
+      Markdown-таблица);
+    * ``text_for_embedding`` — ``internal_chunk.text_for_embedding``
+      (обогащённое: breadcrumb + natural language для таблиц). ``None``
+      остаётся ``None`` — отката на raw НЕТ; правило потребителя:
+      ``chunk.text_for_embedding or chunk.text``.
+
     * ``parent_id`` — ``internal_chunk.parent_id`` (id заголовка, ``"h_1"``)
       либо ``f"doc_{document_id}"`` для чанков без заголовка-родителя
       (группирует «бессемейные» чанки документа в одну логическую группу
       для Parent-Child retrieval).
-    * ``token_count`` — ``count_tokens(text)`` (существующая функция).
+    * ``token_count`` — ``count_tokens(text)`` по RAW-тексту (существующая
+      функция ``chunkers/base.py``).
     * ``metadata``:
         - ``block_type``: ``"table"``/``"text"`` (новая конвенция BEAR;
           отличается от внутреннего ``chunk_type``, но выводится из него);
         - ``parent_id``: для Parent-Child retrieval (см. docs);
         - ``breadcrumb``: путь заголовков до чанка;
+        - ``chunk_order``: порядок чанка внутри родителя;
         - ``mime_type``: ``None`` (заполняется позже в ingestion pipeline);
         - ``table_representation``: ``"markdown"`` для таблиц, иначе ``None``;
         - ``attachments``: ``[]`` (заглушка).
+
+    Входной ``internal_chunk`` НЕ мутируется (REQ-22): все значения только
+    читаются, новый ``metadata``-словарь создаётся целиком.
     """
-    # text_for_embedding — обогащённый текст (с breadcrumb). У чанков без
-    # breadcrumb гибридный чанкер оставляет None — откатываемся на raw-текст.
-    text = internal_chunk.text_for_embedding or internal_chunk.text
+    text = internal_chunk.text
+    text_for_embedding = internal_chunk.text_for_embedding
     parent_id = getattr(internal_chunk, "parent_id", None) or f"doc_{document_id}"
     block_type = "table" if is_table(internal_chunk) else "text"
 
@@ -79,10 +85,12 @@ def map_internal_to_architectural_chunk(
         sequence=sequence,
         text=text,
         token_count=count_tokens(text),
+        text_for_embedding=text_for_embedding,
         metadata={
             "block_type": block_type,
             "parent_id": parent_id,  # Ключевое поле для Parent-Child retrieval
             "breadcrumb": getattr(internal_chunk, "breadcrumb", None),
+            "chunk_order": internal_chunk.chunk_order,
             "mime_type": None,  # Заполнится позже в ingestion pipeline
             "table_representation": "markdown" if block_type == "table" else None,
             "attachments": [],  # Заглушка

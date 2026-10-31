@@ -463,6 +463,8 @@ class TestHybridBreadcrumbEnrichment:
         texts = [c for c in chunks if c.metadata["chunk_type"] == "text"]
         assert [c for c in texts if c.breadcrumb]
         for chunk in [c for c in texts if c.breadcrumb]:
+            # raw текст не обогащается, крошка живёт только в embedding-поле
+            assert not chunk.text.startswith("[")
             assert chunk.text_for_embedding == f"[{chunk.breadcrumb}] {chunk.text}"
 
     def test_table_chunks(self):
@@ -472,8 +474,32 @@ class TestHybridBreadcrumbEnrichment:
         assert tables
         for chunk in tables:
             assert chunk.breadcrumb == "Раздел 2 > 2.3 Основные показатели"
-            assert chunk.text.startswith(f"[{chunk.breadcrumb}] ")
+            # `text` — исходный Markdown-табличный фрагмент без префикса
+            assert chunk.text.startswith("|")
+            assert not chunk.text.startswith("[")
             assert chunk.text_for_embedding.startswith(f"[{chunk.breadcrumb}] ")
+            assert "|" not in chunk.text_for_embedding
+
+    def test_table_chunk_without_breadcrumb(self):
+        from rag_parser.core.interfaces import DocumentNode
+
+        tree = DocumentNode(
+            type="document", level=0, text="", children=[
+                DocumentNode(type="table", level=0,
+                             text="| A | B |\n|---|---|\n| 1 | 2 |",
+                             children=[], metadata={}),
+            ], metadata={},
+        )
+        hybrid = HybridRagChunker(text_strategy="token", chunk_size=100, overlap=10)
+        chunks = hybrid.chunk("ignored", {"source": "doc.md"}, tree=tree)
+        tables = [c for c in chunks if c.metadata["chunk_type"] == "table"]
+        assert tables
+        for chunk in tables:
+            assert chunk.breadcrumb is None
+            assert chunk.metadata.get("breadcrumb") is None
+            assert chunk.text.startswith("|")
+            assert chunk.text_for_embedding
+            assert not chunk.text_for_embedding.startswith("[")
             assert "|" not in chunk.text_for_embedding
 
     def test_no_headers(self):

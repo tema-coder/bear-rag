@@ -52,8 +52,9 @@ class HybridRagChunker(BaseChunker):
     segment is chunked with the breadcrumb of its enclosing headers;
     otherwise breadcrumbs are tracked from Markdown ``#``-headers.
     Text chunks get ``text_for_embedding = "[crumb] text"``; table chunks
-    get the ``[crumb]`` prefix on BOTH representations. Without headers
-    above a chunk ``breadcrumb`` stays ``None``.
+    keep raw Markdown in ``text`` and get the ``[crumb]`` prefix only on
+    ``text_for_embedding``. Without headers above a chunk ``breadcrumb``
+    stays ``None``.
     """
 
     name = "hybrid"
@@ -374,8 +375,9 @@ class HybridRagChunker(BaseChunker):
                 table_chunk.metadata["chunk_order"] = order
             order += 1
             if breadcrumb:
+                # raw Markdown таблицы остаётся в `text`; крошка идёт только
+                # в `text_for_embedding` (пустое значение не подменяем raw).
                 table_chunk.metadata["breadcrumb"] = breadcrumb
-                table_chunk.text = enrich_text(table_chunk.text, breadcrumb)
                 if table_chunk.text_for_embedding:
                     table_chunk.text_for_embedding = enrich_text(
                         table_chunk.text_for_embedding, breadcrumb

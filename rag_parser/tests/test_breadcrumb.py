@@ -121,13 +121,15 @@ class TestHybridEnrichment:
             assert chunk.text_for_embedding == f"[{chunk.breadcrumb}] {chunk.text}"
             assert chunk.metadata["breadcrumb"] == chunk.breadcrumb
 
-    def test_table_chunks_both_enriched_no_pipes(self):
+    def test_table_chunks_breadcrumb_only_in_embedding(self):
         chunks = self._chunker().chunk("ignored", {"source": "d"}, tree=_tree())
         tables = [c for c in chunks if c.metadata["chunk_type"] == "table"]
         assert tables
         for chunk in tables:
             assert chunk.breadcrumb == "Раздел 2 > 2.3 Основные показатели"
-            assert chunk.text.startswith(f"[{chunk.breadcrumb}] ")
+            # raw Markdown остаётся в `text`, крошка — только в embedding-поле
+            assert chunk.text.startswith("|")
+            assert not chunk.text.startswith("[")
             assert chunk.text_for_embedding.startswith(f"[{chunk.breadcrumb}] ")
             assert "|" not in chunk.text_for_embedding
 

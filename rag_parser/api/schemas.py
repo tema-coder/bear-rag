@@ -39,9 +39,12 @@ class ArchitecturalChunkResponse(BaseModel):
     Новое опциональное поле ``architectural_chunks`` содержит чанки в
     формате, готовом к эмбеддингу и сохранению в PostgreSQL/Qdrant.
 
-    ``text`` — обогащённый текст для эмбеддинга (маппится из
-    внутреннего ``Chunk.text_for_embedding``). ``metadata`` несёт
-    ``parent_id``, ``block_type``, ``breadcrumb`` для Parent-Child
+    ADR-003: два текстовых представления. ``text`` — исходное (абзац /
+    Markdown-таблица), ``text_for_embedding`` — обогащённое (breadcrumb +
+    natural language для таблиц; ``None``, если обогащения нет — отката на
+    ``text`` на уровне схемы НЕТ, правило потребителя:
+    ``text_for_embedding or text``). ``metadata`` несёт ``parent_id``,
+    ``block_type``, ``breadcrumb``, ``chunk_order`` для Parent-Child
     retrieval (см. ``docs/parent_child_retrieval_contract.md``).
     """
 
@@ -51,6 +54,7 @@ class ArchitecturalChunkResponse(BaseModel):
     sequence: int
     text: str
     token_count: int
+    text_for_embedding: Optional[str] = None
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
 

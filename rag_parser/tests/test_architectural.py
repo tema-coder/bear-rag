@@ -17,8 +17,6 @@ from __future__ import annotations
 
 from uuid import UUID, uuid4
 
-import pytest
-
 from rag_parser.core.entities import (
     ContentBlock,
     ContentBlockType,
@@ -45,6 +43,7 @@ def _internal_chunk(
     parent_id: str | None = "h_1",
     breadcrumb: str | None = "Заголовок",
     chunk_type: str | None = "text",
+    chunk_order: int = 0,
 ) -> InternalChunk:
     """Внутренний чанк с полями, как ставит HybridRagChunker."""
     metadata = {}
@@ -59,7 +58,7 @@ def _internal_chunk(
         text_for_embedding=text_for_embedding,
         breadcrumb=breadcrumb,
         parent_id=parent_id,
-        chunk_order=0,
+        chunk_order=chunk_order,
     )
 
 
@@ -267,15 +266,18 @@ class TestChunkMapper:
         ac = map_internal_to_architectural_chunk(_internal_chunk(), uuid4(), 1, 0)
         assert isinstance(ac.id, UUID)
 
-    def test_text_is_text_for_embedding(self):
-        """chunk.text = internal_chunk.text_for_embedding (именно это поле)."""
+    def test_text_is_raw_internal_text(self):
+        """ADR-003: chunk.text = internal_chunk.text (исходное представление)."""
         ac = map_internal_to_architectural_chunk(
-            _internal_chunk(text_for_embedding="[crumb] обогащённый текст"),
+            _internal_chunk(
+                text="raw текст", text_for_embedding="[crumb] обогащённый текст"
+            ),
             uuid4(),
             1,
             0,
         )
-        assert ac.text == "[crumb] обогащённый текст"
+        assert ac.text == "raw текст"
+        assert ac.text_for_embedding == "[crumb] обогащённый текст"
 
     def test_text_not_empty(self):
         """chunk.text не пустой (критерий приёмки Шага 7)."""
@@ -284,8 +286,8 @@ class TestChunkMapper:
         )
         assert ac.text
 
-    def test_text_fallback_when_no_embedding(self):
-        """text_for_embedding=None -> откат на internal_chunk.text (не пустой)."""
+    def test_text_for_embedding_none_stays_none(self):
+        """text_for_embedding=None -> None (отката на raw НЕТ, ADR-003)."""
         ac = map_internal_to_architectural_chunk(
             _internal_chunk(text="raw текст", text_for_embedding=None),
             uuid4(),
@@ -293,6 +295,7 @@ class TestChunkMapper:
             0,
         )
         assert ac.text == "raw текст"
+        assert ac.text_for_embedding is None
 
     def test_metadata_has_required_keys(self):
         """metadata содержит parent_id, block_type, breadcrumb (критерий Шага 7)."""
@@ -344,14 +347,23 @@ class TestChunkMapper:
         assert ac.token_count > 0
 
     def test_token_count_uses_existing_count_tokens(self):
-        """token_count считается существующей count_tokens (tiktoken cl100k_base)."""
+        """token_count считается по RAW ``text`` через count_tokens (ADR-003)."""
         from rag_parser.chunkers.base import count_tokens
 
-        text = "[crumb] тестовый текст для проверки токенов"
+        raw = "тестовый текст для проверки токенов"
+        enriched = "[crumb] обогащённый текст для эмбеддинга"
         ac = map_internal_to_architectural_chunk(
-            _internal_chunk(text_for_embedding=text), uuid4(), 1, 0
+            _internal_chunk(text=raw, text_for_embedding=enriched), uuid4(), 1, 0
         )
-        assert ac.token_count == count_tokens(text)
+        assert ac.token_count == count_tokens(raw)
+        assert ac.token_count != count_tokens(enriched)
+
+    def test_metadata_has_chunk_order(self):
+        """metadata["chunk_order"] = internal_chunk.chunk_order."""
+        ac = map_internal_to_architectural_chunk(
+            _internal_chunk(chunk_order=5), uuid4(), 1, 0
+        )
+        assert ac.metadata["chunk_order"] == 5
 
     def test_document_id_and_version_propagated(self):
         doc_id = uuid4()
