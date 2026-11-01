@@ -19,12 +19,15 @@ stub-провайдеров и :class:`InMemoryVectorStore`. Сеть, веса 
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Dict, List, Optional
 from uuid import uuid4
 
 import httpx
 import pytest
+from starlette.datastructures import Headers
 
+import rag_parser.main as main_module
 from rag_parser.api.composition import PipelineServices, get_services
 from rag_parser.api.dependencies import document_store
 from rag_parser.application.index_document import IndexDocumentService
@@ -91,23 +94,29 @@ def _build_services(
     *,
     store: Optional[InMemoryVectorStore] = None,
     embedding=None,
+    config=None,
 ) -> PipelineServices:
-    actual_store = store if store is not None else InMemoryVectorStore(settings)
+    config = config if config is not None else settings
+    actual_store = (
+        store if store is not None else InMemoryVectorStore(config)
+    )
     actual_store.ensure_collection()
     actual_embedding = (
-        embedding if embedding is not None else StubEmbeddingProvider(settings)
+        embedding if embedding is not None else StubEmbeddingProvider(config)
     )
-    sparse = StubSparseEncoder(settings)
-    reranker = StubReranker(settings)
+    sparse = StubSparseEncoder(config)
+    reranker = StubReranker(config)
     return PipelineServices(
-        settings=settings,
+        settings=config,
         embedding=actual_embedding,
         sparse=sparse,
         reranker=reranker,
         store=actual_store,
-        indexer=IndexDocumentService(actual_embedding, sparse, actual_store, settings),
+        indexer=IndexDocumentService(
+            actual_embedding, sparse, actual_store, config
+        ),
         searcher=SearchService(
-            actual_embedding, sparse, reranker, actual_store, settings
+            actual_embedding, sparse, reranker, actual_store, config
         ),
     )
 
@@ -545,3 +554,77 @@ async def test_invalid_document_id_in_path_returns_400(api, method):
         else:
             response = await client.delete("/api/index/not-a-uuid")
     _assert_error(response, 400, "invalid_document_id")
+
+
+# --------------------------------------------------------------------------- #
+# 9. Условия security-I4-T7b: M-02 (лимит чанков), L-02 (лимит JSON-тела)
+# --------------------------------------------------------------------------- #
+
+
+async def test_index_over_chunk_limit_returns_413_and_keeps_index():
+    """M-02: 413 ``too_many_chunks`` без текста, индекс не меняется.
+
+    Лимит задаётся копией настроек в ``PipelineServices`` — глобальный
+    ``settings`` (singleton) не мутируется.
+    """
+    config = settings.model_copy(update={"MAX_CHUNKS_PER_DOCUMENT": 2})
+    custom = _install(_build_services(config=config))
+
+    existing = str(uuid4())
+    _add_document(existing, [_chunk(0)])
+    async with _client() as client:
+        indexed = await client.post(f"/api/index/{existing}", json={})
+        assert indexed.status_code == 200, indexed.text
+
+        over = str(uuid4())
+        _add_document(over, [_chunk(0), _chunk(1), _chunk(2)])
+        before = custom.store.stats(_scope()).points
+        response = await client.post(f"/api/index/{over}", json={})
+
+    body = response.json()
+    assert response.status_code == 413, response.text
+    assert body["error"] == "too_many_chunks"
+    assert body["detail"] == "Document has too many chunks"
+    assert body["count"] == 3
+    assert body["limit"] == 2
+    assert LONG_TEXT not in response.text
+    assert custom.store.stats(_scope()).points == before == 1
+
+
+async def test_search_body_over_limit_returns_payload_too_large(api):
+    """L-02: ``Content-Length`` > 1 MiB на ``/api/search`` → 413 без деталей."""
+    limit = main_module.JSON_BODY_LIMIT_BYTES
+    body = b"x" * (limit + 1)
+
+    async with _client() as client:
+        response = await client.post(
+            "/api/search",
+            content=body,
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(limit + 1),
+            },
+        )
+
+    assert response.status_code == 413, response.text
+    assert response.json() == {
+        "detail": "Request body is too large",
+        "error": "payload_too_large",
+    }
+
+
+async def test_json_body_limit_ignores_malformed_content_length():
+    """Нечисловой ``Content-Length`` не роняет middleware (ветка ``ValueError``)."""
+    sentinel = object()
+
+    async def call_next(_request):
+        return sentinel
+
+    request = SimpleNamespace(
+        url=SimpleNamespace(path="/api/search"),
+        headers=Headers({"content-length": "not-a-number"}),
+    )
+
+    assert (
+        await main_module.limit_json_body(request, call_next) is sentinel
+    )

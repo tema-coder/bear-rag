@@ -132,6 +132,13 @@ class TestMetaEndpoints:
 
 
 class TestParse:
+    def test_parse_with_file_not_affected_by_json_body_limit(self, client, text_files):
+        """L-02: лимит JSON-тела не применяется к multipart `/api/parse`."""
+        files, data = upload(text_files["txt_utf8"])
+        response = client.post("/api/parse", files=files, data=data)
+        assert response.status_code == 200, response.text
+        assert "payload_too_large" not in response.text
+
     @pytest.mark.parametrize(
         "kind", ["txt", "csv", "tsv", "html", "htm", "docx", "xlsx", "xls", "pdf"]
     )

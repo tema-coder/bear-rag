@@ -68,23 +68,29 @@ def _build_services(
     *,
     store: Optional[InMemoryVectorStore] = None,
     embedding: Any = None,
+    config: Any = None,
 ) -> PipelineServices:
-    actual_store = store if store is not None else InMemoryVectorStore(settings)
+    config = config if config is not None else settings
+    actual_store = (
+        store if store is not None else InMemoryVectorStore(config)
+    )
     actual_store.ensure_collection()
     actual_embedding = (
-        embedding if embedding is not None else StubEmbeddingProvider(settings)
+        embedding if embedding is not None else StubEmbeddingProvider(config)
     )
-    sparse = StubSparseEncoder(settings)
-    reranker = StubReranker(settings)
+    sparse = StubSparseEncoder(config)
+    reranker = StubReranker(config)
     return PipelineServices(
-        settings=settings,
+        settings=config,
         embedding=actual_embedding,
         sparse=sparse,
         reranker=reranker,
         store=actual_store,
-        indexer=IndexDocumentService(actual_embedding, sparse, actual_store, settings),
+        indexer=IndexDocumentService(
+            actual_embedding, sparse, actual_store, config
+        ),
         searcher=SearchService(
-            actual_embedding, sparse, reranker, actual_store, settings
+            actual_embedding, sparse, reranker, actual_store, config
         ),
     )
 
@@ -103,6 +109,12 @@ def api() -> PipelineServices:
     services = _build_services()
     app.dependency_overrides[get_services] = lambda: services
     return services
+
+
+def _install(custom: PipelineServices) -> PipelineServices:
+    """Устанавливает произвольный граф сервисов (без мутации global settings)."""
+    app.dependency_overrides[get_services] = lambda: custom
+    return custom
 
 
 def _client() -> httpx.AsyncClient:
@@ -189,9 +201,10 @@ def test_too_many_chunks_rejected_before_providers_and_store():
 
 
 @pytest.mark.asyncio
-async def test_index_over_limit_returns_413_without_text(api, monkeypatch):
+async def test_index_over_limit_returns_413_without_text():
     """3 чанка при лимите 2: 413 ``too_many_chunks``, индекс не меняется."""
-    monkeypatch.setattr(settings, "MAX_CHUNKS_PER_DOCUMENT", 2)
+    config = settings.model_copy(update={"MAX_CHUNKS_PER_DOCUMENT": 2})
+    custom = _install(_build_services(config=config))
     document_id = str(uuid4())
     _add_document(document_id, [_chunk_dict(0), _chunk_dict(1), _chunk_dict(2)])
 
@@ -204,13 +217,14 @@ async def test_index_over_limit_returns_413_without_text(api, monkeypatch):
     assert body["count"] == 3
     assert body["limit"] == 2
     assert SECRET_TEXT not in response.text
-    assert api.store.stats(_scope()).points == 0
+    assert custom.store.stats(_scope()).points == 0
 
 
 @pytest.mark.asyncio
-async def test_index_exactly_at_limit_succeeds(api, monkeypatch):
+async def test_index_exactly_at_limit_succeeds():
     """Ровно лимит — валидный запрос: 200, точки записаны."""
-    monkeypatch.setattr(settings, "MAX_CHUNKS_PER_DOCUMENT", 2)
+    config = settings.model_copy(update={"MAX_CHUNKS_PER_DOCUMENT": 2})
+    custom = _install(_build_services(config=config))
     document_id = str(uuid4())
     _add_document(document_id, [_chunk_dict(0), _chunk_dict(1)])
 
@@ -219,7 +233,7 @@ async def test_index_exactly_at_limit_succeeds(api, monkeypatch):
 
     assert response.status_code == 200, response.text
     assert response.json()["indexed"] == 2
-    assert api.store.stats(_scope()).points == 2
+    assert custom.store.stats(_scope()).points == 2
 
 
 def test_max_chunks_per_document_config_bounds():
@@ -417,7 +431,10 @@ async def test_search_body_over_one_mib_returns_413(api):
         response = await client.post(
             "/api/search",
             content=body,
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(len(body)),
+            },
         )
 
     assert response.status_code == 413, response.text
