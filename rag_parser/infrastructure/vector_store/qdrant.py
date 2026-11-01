@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import copy
 import math
-from typing import Any, Dict, Final, Iterable, List, Sequence, Tuple
+from typing import Any, Callable, Dict, Final, Iterable, List, Sequence, Tuple, TypeVar
 
 from qdrant_client import QdrantClient, models
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
@@ -58,7 +58,11 @@ from rag_parser.infrastructure.vector_store.filters import (
     check_filters,
     check_payload,
 )
-from rag_parser.infrastructure.vector_store.rrf import DEFAULT_RRF_K, fuse_rrf
+from rag_parser.infrastructure.vector_store.rrf import (
+    DEFAULT_RRF_K,
+    check_rrf_k,
+    fuse_rrf,
+)
 from rag_parser.infrastructure.vector_store.schema import (
     DENSE_VECTOR_NAME,
     DISTANCE,
@@ -96,17 +100,52 @@ _TRANSPORT_ERRORS: Final[Tuple[type[BaseException], ...]] = (
 #: Диагностика отсутствующей коллекции (без URL и ключа).
 _NO_COLLECTION: Final[str] = "collection is not created"
 
+_T = TypeVar("_T")
+
 
 def _unavailable(operation: str) -> VectorStoreUnavailableError:
     """Ошибка транспорта с безопасным текстом (без URL/ключа/причины).
 
     Причина намеренно не пересказывается: ``str`` исходного исключения может
-    содержать ``http://user:pass@host`` или токен. Тип операции даёт достаточно
-    контекста для логов, а детали — в трейсе (он остаётся в ``__context__``).
+    содержать ``http://user:pass@host`` или ``api_key``. Поднимать её нужно
+    **вне** ``except`` — через :func:`_call`: ``raise ... from None`` внутри
+    обработчика очищает только ``__cause__``, а ``__context__`` сохраняет
+    исходное исключение с секретом (D-02 security-I3-T7).
     """
     return VectorStoreUnavailableError(
         f"vector store is unavailable: {operation} failed"
     )
+
+
+def _call(operation: str, call: Callable[[], _T]) -> _T:
+    """Выполняет RPC, превращая ошибки транспорта в ``VectorStoreUnavailableError``.
+
+    ``raise`` намеренно стоит **после** ``try/except``: к этому моменту
+    Python уже вышел из обработчика и снял текущее исключение, поэтому у
+    результата ``__context__ is None``. Вариант ``raise _unavailable(...)
+    from None`` внутри ``except`` оставлял бы исходный ``ResponseHandlingException``
+    (с URL и ``api_key``) в ``__context__`` — его прочитает любой
+    сериализатор цепочки, игнорирующий ``__suppress_context__`` (D-02).
+
+    Args:
+        operation: имя операции для диагностики (без URL/секретов).
+        call: сама RPC-операция (closure над клиентом).
+
+    Returns:
+        Результат ``call`` без изменений.
+
+    Raises:
+        VectorStoreUnavailableError: транспорт/сервер недоступен. Текст
+            содержит только имя операции; причина не цепляется ни как
+            ``__cause__``, ни как ``__context__``.
+    """
+    error: VectorStoreUnavailableError | None = None
+    try:
+        return call()
+    except _TRANSPORT_ERRORS:
+        # Только факт сбоя: str(исходного) может содержать URL/api_key.
+        error = _unavailable(operation)
+    raise error
 
 
 def _all_finite(values: Sequence[float]) -> bool:
@@ -349,10 +388,10 @@ class QdrantVectorStore(VectorStore):
         недоступное хранилище (диагностика ``collection is not created``),
         иначе поиск «молча» отвечал бы пустым результатом на неверный ENV.
         """
-        try:
-            exists = self._client.collection_exists(self._collection)
-        except _TRANSPORT_ERRORS:
-            raise _unavailable("collection_exists") from None
+        exists = _call(
+            "collection_exists",
+            lambda: self._client.collection_exists(self._collection),
+        )
         if not exists:
             raise VectorStoreUnavailableError(
                 f"{_NO_COLLECTION}: {self._collection}"
@@ -361,14 +400,15 @@ class QdrantVectorStore(VectorStore):
 
     def _count(self, filters: RetrievalFilters) -> int:
         """``count(exact=True)`` по фильтру (транспортные ошибки маппятся)."""
-        try:
-            result = self._client.count(
+        query_filter = _to_filter(filters)
+        result = _call(
+            "count",
+            lambda: self._client.count(
                 self._collection,
-                count_filter=_to_filter(filters),
+                count_filter=query_filter,
                 exact=True,
-            )
-        except _TRANSPORT_ERRORS:
-            raise _unavailable("count") from None
+            ),
+        )
         return int(result.count)
 
     # ------------------------------------------------------------------ #
@@ -388,21 +428,26 @@ class QdrantVectorStore(VectorStore):
             VectorStoreUnavailableError: транспорт/сервер недоступен.
         """
         spec = self._fix_dimension()
-        try:
-            exists = self._client.collection_exists(self._collection)
-            if exists:
-                self._verify_schema(spec)
-                return
-            self._create_collection(spec)
-            for field, schema_name in PAYLOAD_INDEXES.items():
-                self._client.create_payload_index(
-                    self._collection,
-                    field_name=field,
-                    field_schema=_PAYLOAD_SCHEMAS[schema_name],
-                    wait=True,
-                )
-        except _TRANSPORT_ERRORS:
-            raise _unavailable("ensure_collection") from None
+        exists = _call(
+            "collection_exists",
+            lambda: self._client.collection_exists(self._collection),
+        )
+        if exists:
+            self._verify_schema(spec)
+            return
+        _call("create_collection", lambda: self._create_collection(spec))
+        for field, schema_name in PAYLOAD_INDEXES.items():
+            _call(
+                "create_payload_index",
+                lambda field=field, schema_name=schema_name: (
+                    self._client.create_payload_index(
+                        self._collection,
+                        field_name=field,
+                        field_schema=_PAYLOAD_SCHEMAS[schema_name],
+                        wait=True,
+                    )
+                ),
+            )
 
     def _create_collection(self, spec: CollectionSpec) -> None:
         """``create_collection`` с named dense + sparse (A.1/A.2)."""
@@ -428,7 +473,10 @@ class QdrantVectorStore(VectorStore):
             ConfigurationError: размерность dense не совпала или sparse-вектора
                 нет. Сообщение содержит только числа/имена векторов.
         """
-        info = self._client.get_collection(self._collection)
+        info = _call(
+            "get_collection",
+            lambda: self._client.get_collection(self._collection),
+        )
         params = info.config.params
         vectors = params.vectors
         dense = vectors.get(spec.dense_vector_name) if isinstance(vectors, dict) else None
@@ -506,10 +554,12 @@ class QdrantVectorStore(VectorStore):
         batch = list(prepared.values())
         for start in range(0, len(batch), UPSERT_BATCH_SIZE):
             chunk = batch[start : start + UPSERT_BATCH_SIZE]
-            try:
-                self._client.upsert(collection, points=chunk, wait=True)
-            except _TRANSPORT_ERRORS:
-                raise _unavailable("upsert") from None
+            _call(
+                "upsert",
+                lambda chunk=chunk: self._client.upsert(
+                    collection, points=chunk, wait=True
+                ),
+            )
         return len(prepared)
 
     def delete(self, filters: RetrievalFilters) -> int:
@@ -525,14 +575,15 @@ class QdrantVectorStore(VectorStore):
         check_filters(filters)
         collection = self._require_collection()
         removed = self._count(filters)
-        try:
-            self._client.delete(
+        query_filter = _to_filter(filters)
+        _call(
+            "delete",
+            lambda: self._client.delete(
                 collection,
-                points_selector=models.FilterSelector(filter=_to_filter(filters)),
+                points_selector=models.FilterSelector(filter=query_filter),
                 wait=True,
-            )
-        except _TRANSPORT_ERRORS:
-            raise _unavailable("delete") from None
+            ),
+        )
         return removed
 
     def search(
@@ -559,17 +610,17 @@ class QdrantVectorStore(VectorStore):
             return []
         collection = self._require_collection()
         query_filter = _to_filter(filters)
-        try:
-            response = self._client.query_points(
+        response = _call(
+            "search",
+            lambda: self._client.query_points(
                 collection,
                 query=query,
                 using=DENSE_VECTOR_NAME,
                 query_filter=query_filter,
                 limit=top_k,
                 with_payload=True,
-            )
-        except _TRANSPORT_ERRORS:
-            raise _unavailable("search") from None
+            ),
+        )
         return [
             SearchHit(
                 chunk_id=chunk_id,
@@ -599,7 +650,8 @@ class QdrantVectorStore(VectorStore):
 
         Raises:
             ConfigurationError: неполный скоуп, неверная размерность,
-                ``nan``/``inf`` в dense/sparse или ``rrf_k <= 0``.
+                ``nan``/``inf`` в dense/sparse или ``rrf_k <= 0``
+                (проверка ``rrf_k`` — **до** любого RPC, D-01).
             VectorStoreUnavailableError: коллекция не создана или транспорт.
         """
         check_filters(filters)
@@ -609,18 +661,24 @@ class QdrantVectorStore(VectorStore):
         indices, values = _coerce_sparse(sparse, role="query")
         if top_k <= 0 or prefetch <= 0:
             return []
+        # D-01: невалидный ``rrf_k`` — конфигурационная ошибка, а не сетевой
+        # отказ. Проверка стоит до RPC (collection_exists/query_points), иначе
+        # при недоступном сервере вызывающий получил бы
+        # ``VectorStoreUnavailableError`` вместо ``ConfigurationError``.
+        check_rrf_k(rrf_k)
         collection = self._require_collection()
         query_filter = _to_filter(filters)
-        try:
-            dense_points = self._client.query_points(
+
+        def _queries() -> Tuple[List[Any], List[Any]]:
+            dense_response = self._client.query_points(
                 collection,
                 query=dense_query,
                 using=DENSE_VECTOR_NAME,
                 query_filter=query_filter,
                 limit=prefetch,
                 with_payload=True,
-            ).points
-            sparse_points = (
+            )
+            sparse_response = (
                 self._client.query_points(
                     collection,
                     query=models.SparseVector(indices=indices, values=values),
@@ -628,12 +686,15 @@ class QdrantVectorStore(VectorStore):
                     query_filter=query_filter,
                     limit=prefetch,
                     with_payload=True,
-                ).points
+                )
                 if indices
-                else []
+                else None
             )
-        except _TRANSPORT_ERRORS:
-            raise _unavailable("search_hybrid") from None
+            return dense_response.points, (
+                sparse_response.points if sparse_response is not None else []
+            )
+
+        dense_points, sparse_points = _call("search_hybrid", _queries)
 
         dense_ranked = _dedupe(dense_points, prefetch)
         sparse_ranked = _dedupe(sparse_points, prefetch)

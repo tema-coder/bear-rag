@@ -20,11 +20,28 @@ from typing import Final, Sequence
 
 from rag_parser.core.errors import ConfigurationError
 
-__all__ = ["DEFAULT_RRF_K", "fuse_rrf"]
+__all__ = ["DEFAULT_RRF_K", "check_rrf_k", "fuse_rrf"]
 
 #: Совпадает с ``Settings.RRF_K`` (ENV ``RRF_K``, по умолчанию 60).
 #: Дублируется литералом, чтобы модуль не тянул ``core.config`` (pydantic).
 DEFAULT_RRF_K: Final[int] = 60
+
+
+def check_rrf_k(rrf_k: int) -> None:
+    """Проверяет константу сглаживания ``k`` до любого чтения/слияния.
+
+    Единственная реализация правила: её вызывают и :func:`fuse_rrf`, и
+    ``QdrantVectorStore.search_hybrid``. Адаптеру проверка нужна **до** RPC:
+    иначе невалидный ``RRF_K`` из ENV выяснялся бы после двух запросов к
+    Qdrant (или подменялся ``VectorStoreUnavailableError`` при недоступном
+    сервере, то есть ошибка конфигурации маскировалась бы сетевой).
+
+    Raises:
+        ConfigurationError: ``rrf_k <= 0`` (деление на ноль / бессмысленный
+            скор). Сообщение содержит только число.
+    """
+    if rrf_k <= 0:
+        raise ConfigurationError(f"rrf_k must be greater than 0; got {rrf_k}")
 
 
 def _rank_branch(
@@ -70,8 +87,7 @@ def fuse_rrf(
     Raises:
         ConfigurationError: ``rrf_k <= 0`` (деление на ноль / бессмысленный скор).
     """
-    if rrf_k <= 0:
-        raise ConfigurationError(f"rrf_k must be greater than 0; got {rrf_k}")
+    check_rrf_k(rrf_k)
     if top_k <= 0:
         return []
 

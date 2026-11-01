@@ -535,6 +535,7 @@ class TestTransportErrors:
         assert f"{label} failed" in message
         # Исходное исключение не прицеплено: трейс не печатает URL.
         assert excinfo.value.__cause__ is None
+        assert excinfo.value.__context__ is None
 
     def test_collection_exists_failure_is_sanitized(self) -> None:
         error = ResponseHandlingException("http://user:pass@host:6333")
@@ -544,6 +545,7 @@ class TestTransportErrors:
             store.search(_vector([1.0]), _filters(), top_k=5)
         assert "collection_exists" in str(excinfo.value)
         assert "user" not in str(excinfo.value)
+        assert excinfo.value.__context__ is None
 
     def test_unexpected_response_becomes_unavailable(self) -> None:
         error = UnexpectedResponse(
@@ -567,6 +569,62 @@ class TestTransportErrors:
         with pytest.raises(VectorStoreUnavailableError) as excinfo:
             store.stats(_filters())
         assert "user" not in str(excinfo.value)
+
+
+class TestTransportContextIsCleared:
+    """D-02: секрет не остаётся даже в ``__context__`` (security hygiene).
+
+    ``raise X from None`` внутри ``except`` очищает только ``__cause__`` и
+    выставляет ``__suppress_context__``, а ``__context__`` продолжает хранить
+    ``ResponseHandlingException`` с URL и ``api_key``. Здесь поднятие
+    происходит вне обработчика (``_call``), поэтому цепочка пуста целиком.
+    """
+
+    SECRET = "http://user:pass@host:6333 api_key=s3cr3t"
+
+    def _assert_clean(self, error: VectorStoreUnavailableError) -> None:
+        assert error.__cause__ is None
+        assert error.__context__ is None
+        # Подавлять нечего: контекста нет вовсе, а не «скрыт флагом».
+        assert error.__suppress_context__ is False
+        assert "s3cr3t" not in repr(error)
+        assert "s3cr3t" not in str(error)
+
+    def test_collection_exists_failure_clears_context(self) -> None:
+        store = QdrantVectorStore(
+            _settings(),
+            client=_FailingClient(ResponseHandlingException(self.SECRET)),
+        )
+
+        with pytest.raises(VectorStoreUnavailableError) as excinfo:
+            store.search(_vector([1.0]), _filters(), top_k=5)
+
+        self._assert_clean(excinfo.value)
+
+    def test_query_failure_clears_context(self) -> None:
+        store = _store()
+        store.ensure_collection()
+        store._client = _FailingMethodClient(
+            store._client, "query_points", ResponseHandlingException(self.SECRET)
+        )
+
+        with pytest.raises(VectorStoreUnavailableError) as excinfo:
+            store.search_hybrid(
+                _vector([1.0]), _sparse(a=1.0), _filters(), top_k=5
+            )
+
+        self._assert_clean(excinfo.value)
+
+    def test_ensure_collection_failure_clears_context(self) -> None:
+        store = QdrantVectorStore(
+            _settings(),
+            client=_FailingClient(ResponseHandlingException(self.SECRET)),
+        )
+
+        with pytest.raises(VectorStoreUnavailableError) as excinfo:
+            store.ensure_collection()
+
+        self._assert_clean(excinfo.value)
 
 
 class TestMissingCollection:
@@ -775,6 +833,7 @@ class TestUpsertBatching:
             assert secret not in message
         assert "upsert failed" in message
         assert excinfo.value.__cause__ is None
+        assert excinfo.value.__context__ is None
         # Частичная запись документирована: первая пачка закоммичена, вторая нет.
         assert client.calls == 2
         assert store.stats(_filters()).points == UPSERT_BATCH_SIZE
@@ -1263,6 +1322,75 @@ class TestHybridRrfValidation:
         # D-01: сейчас ``fuse_rrf`` вызывается после двух ``query_points``,
         # поэтому список не пуст. Тест красный до исправления адаптера.
         assert client.calls == []
+
+
+class TestHybridRrfValidationRegressions:
+    """D-01: ``rrf_k`` валидируется до RPC, порядок проверок зафиксирован."""
+
+    @pytest.mark.parametrize("rrf_k", [0, -1, -60])
+    def test_non_positive_rrf_k_makes_no_rpc(self, rrf_k: int) -> None:
+        client = _NoRpcClient()
+        store = QdrantVectorStore(_settings(), client=client)
+
+        with pytest.raises(ConfigurationError, match="rrf_k must be greater than 0"):
+            store.search_hybrid(
+                _vector([1.0]),
+                _sparse(a=1.0),
+                _filters(),
+                top_k=5,
+                prefetch=5,
+                rrf_k=rrf_k,
+            )
+
+        assert client.calls == []
+
+    def test_non_finite_query_is_reported_before_rrf_k(self) -> None:
+        """Порядок: non-finite (R-2) → ``top_k/prefetch`` → ``rrf_k`` (D-01)."""
+        client = _NoRpcClient()
+        store = QdrantVectorStore(_settings(), client=client)
+
+        with pytest.raises(ConfigurationError, match="non-finite"):
+            store.search_hybrid(
+                _vector([float("nan")]),
+                _sparse(a=1.0),
+                _filters(),
+                top_k=5,
+                rrf_k=0,
+            )
+
+        assert client.calls == []
+
+    def test_zero_top_k_short_circuits_before_rrf_k(self) -> None:
+        """``top_k <= 0`` — пустая выдача без ошибки и без RPC (R-4 выше D-01)."""
+        client = _NoRpcClient()
+        store = QdrantVectorStore(_settings(), client=client)
+
+        assert store.search_hybrid(
+            _vector([1.0]),
+            _sparse(a=1.0),
+            _filters(),
+            top_k=0,
+            rrf_k=0,
+        ) == []
+        assert client.calls == []
+
+    def test_invalid_rrf_k_does_not_mask_unavailable_store(self) -> None:
+        """Ошибка конфигурации побеждает сетевую: недоступность не маскирует её."""
+        store = QdrantVectorStore(
+            _settings(),
+            client=_FailingClient(
+                ResponseHandlingException("http://user:pass@host:6333")
+            ),
+        )
+
+        with pytest.raises(ConfigurationError, match="rrf_k"):
+            store.search_hybrid(
+                _vector([1.0]),
+                _sparse(a=1.0),
+                _filters(),
+                top_k=5,
+                rrf_k=-1,
+            )
 
 
 class TestCompositionLaziness:
