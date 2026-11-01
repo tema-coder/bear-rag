@@ -357,6 +357,58 @@ class VectorStoreContract:
         assert len(table_hits) == 1
 
     # ------------------------------------------------------------------ #
+    # 6b. Фильтр применяется ДО отсечения top_k
+    # ------------------------------------------------------------------ #
+    def test_filters_apply_before_top_k(self) -> None:
+        """Фильтр сужает набор до лимита, а не отбрасывает уже выданное.
+
+        Чужая сессия — самый близкий к запросу вектор: если реализация
+        сначала берёт top-k, а потом фильтрует, легитимный хит вытесняется
+        (или выдача пустеет). Ошибка ловится только ``top_k`` меньше числа
+        точек, поэтому отдельный тест, а не расширение проверок фильтров.
+        """
+        store = self._empty_store()
+        dimension = self._dimension(store)
+        query = self._vector(dimension, [1.0, 0.0])
+
+        foreign = self._point(
+            uuid4(),
+            query,
+            self._sparse(a=1.0),
+            session_id=OTHER_SESSION_ID,
+            block_type="text",
+            sequence=0,
+        )
+        table = self._point(
+            uuid4(),
+            self._vector(dimension, [0.9, 0.1]),
+            self._sparse(a=2.0),
+            block_type="table",
+            sequence=1,
+        )
+        text = self._point(
+            uuid4(),
+            self._vector(dimension, [0.5, 1.0]),
+            self._sparse(a=0.5),
+            block_type="text",
+            sequence=2,
+        )
+        store.upsert([foreign, table, text])
+
+        mine = RetrievalFilters(session_id=SESSION_ID)
+        assert [hit.chunk_id for hit in store.search(query, mine, top_k=1)] == [
+            str(table.id)
+        ]
+        text_filters = RetrievalFilters(session_id=SESSION_ID, block_types=("text",))
+        assert [hit.chunk_id for hit in store.search(query, text_filters, top_k=1)] == [
+            str(text.id)
+        ]
+        hybrid = store.search_hybrid(
+            query, self._sparse(a=1.0), mine, top_k=1, prefetch=10
+        )
+        assert [hit.chunk_id for hit in hybrid] == [str(table.id)]
+
+    # ------------------------------------------------------------------ #
     # 7. Иммутабельность (REQ-22)
     # ------------------------------------------------------------------ #
     def test_store_does_not_alias_input_payload_or_hits(self) -> None:
@@ -413,6 +465,9 @@ class VectorStoreContract:
 
         assert store.search(vector, filters, top_k=0) == []
         assert store.search_hybrid(vector, sparse, filters, top_k=0) == []
+        # Отрицательный лимит — не «всё вернуть» и не ошибка сервера Qdrant.
+        assert store.search(vector, filters, top_k=-1) == []
+        assert store.search_hybrid(vector, sparse, filters, top_k=-1) == []
         assert len(store.search(vector, filters, top_k=100)) == 2
         hybrid = store.search_hybrid(vector, sparse, filters, top_k=100, prefetch=100)
         assert len(hybrid) == 2
