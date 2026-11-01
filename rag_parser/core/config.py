@@ -16,6 +16,14 @@ EMBEDDING_DTYPE_CHOICES = ("auto", "float32", "float16")
 QDRANT_MODE_CHOICES = ("server", "local")
 VECTOR_STORE_CHOICES = ("qdrant", "memory")
 
+# Sparse-энкодеры (I2-T2): решение владельца B5 — дефолт Apache-2.0, не NC.
+SPARSE_PROVIDER_CHOICES = ("neural_sparse", "splade", "lexical", "stub")
+# research-03 §3.1: logits (B, 512, ~106k) на батче 32 ≈ 6.9 ГБ → OOM.
+SPARSE_BATCH_SIZE_MAX = 32
+DEFAULT_SPARSE_MODEL_NAME = (
+    "opensearch-project/opensearch-neural-sparse-encoding-multilingual-v1"
+)
+
 
 def _check_choice(value: str, choices: tuple, field_name: str) -> str:
     """Проверяет значение ENUM-поля; ошибка → ValidationError при старте."""
@@ -98,12 +106,16 @@ class Settings(BaseSettings):
     EMBEDDING_MAX_TOKENS: int = 8192
     EMBEDDING_QUERY_INSTRUCTION: str = DEFAULT_EMBEDDING_QUERY_INSTRUCTION
 
-    # --- Sparse-эмбеддинги (SPLADE, A.6) ---------------------------------
-    SPARSE_PROVIDER: str = "splade"  # splade | stub
-    SPARSE_MODEL_NAME: str = "naver/splade-v3"
+    # --- Sparse-эмбеддинги (A.6, адаптировано I2-T2) ----------------------
+    # neural_sparse | splade | lexical | stub. Дефолт — Apache-2.0 модель
+    # OpenSearch (research-03); naver/splade-v3 (CC-BY-NC-SA-4.0, gated)
+    # остаётся опцией сравнения и НЕ является дефолтом (решение B5).
+    SPARSE_PROVIDER: str = "neural_sparse"
+    SPARSE_MODEL_NAME: str = DEFAULT_SPARSE_MODEL_NAME
     SPARSE_MAX_TOKENS: int = 512
     SPARSE_TOP_TERMS: int = 256
-    SPARSE_BATCH_SIZE: int = 32
+    # research-03 §3.1: 8 — уже ~1.7 ГБ только на logits; потолок 32 → OOM.
+    SPARSE_BATCH_SIZE: int = 8
 
     # --- Реранкер (A.6) ---------------------------------------------------
     RERANKER_PROVIDER: str = "qwen3"  # qwen3 | stub
@@ -178,6 +190,23 @@ class Settings(BaseSettings):
     @classmethod
     def _check_embedding_dtype(cls, value: str) -> str:
         return _check_choice(value, EMBEDDING_DTYPE_CHOICES, "EMBEDDING_DTYPE")
+
+    @field_validator("SPARSE_PROVIDER")
+    @classmethod
+    def _check_sparse_provider(cls, value: str) -> str:
+        # Неизвестный провайдер ловится на старте (REQ-9), без fallback.
+        return _check_choice(value, SPARSE_PROVIDER_CHOICES, "SPARSE_PROVIDER")
+
+    @field_validator("SPARSE_BATCH_SIZE")
+    @classmethod
+    def _check_sparse_batch_size(cls, value: int) -> int:
+        # Верхняя граница: logits (B, 512, ~106k) fp32 растут линейно по B.
+        if value > SPARSE_BATCH_SIZE_MAX:
+            raise ValueError(
+                f"SPARSE_BATCH_SIZE must be <= {SPARSE_BATCH_SIZE_MAX}; "
+                f"got {value} (logits of a masked-LM over ~106k vocab will OOM)"
+            )
+        return value
 
     @field_validator("QDRANT_MODE")
     @classmethod

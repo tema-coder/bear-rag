@@ -1,7 +1,8 @@
 """Тесты ENV-конфигурации векторного контура (ТЗ A.6, задача I1-T4).
 
 Проверяем:
-  * дефолты всех переменных A.6 совпадают с ТЗ;
+  * дефолты всех переменных A.6 совпадают с ТЗ (Sparse-блок адаптирован
+    задачей I2-T2: дефолт ``neural_sparse`` вместо ``splade``, батч 8);
   * валидаторы отвергают неположительные размеры/батчи/лимиты/таймаут и
     недопустимые ENUM-значения (``pydantic.ValidationError`` при старте);
   * секреты ``QDRANT_API_KEY`` / ``HF_TOKEN`` не попадают в ``repr`` и
@@ -89,12 +90,15 @@ DEFAULTS = [
     ("EMBEDDING_BATCH_SIZE", 32),
     ("EMBEDDING_MAX_TOKENS", 8192),
     ("EMBEDDING_QUERY_INSTRUCTION", DEFAULT_EMBEDDING_QUERY_INSTRUCTION),
-    # Sparse
-    ("SPARSE_PROVIDER", "splade"),
-    ("SPARSE_MODEL_NAME", "naver/splade-v3"),
+    # Sparse (I2-T2: дефолт — Apache-2.0 OpenSearch, не NC splade-v3)
+    ("SPARSE_PROVIDER", "neural_sparse"),
+    (
+        "SPARSE_MODEL_NAME",
+        "opensearch-project/opensearch-neural-sparse-encoding-multilingual-v1",
+    ),
     ("SPARSE_MAX_TOKENS", 512),
     ("SPARSE_TOP_TERMS", 256),
-    ("SPARSE_BATCH_SIZE", 32),
+    ("SPARSE_BATCH_SIZE", 8),
     # Rerank
     ("RERANKER_PROVIDER", "qwen3"),
     ("RERANKER_MODEL_NAME", "Qwen/Qwen3-Reranker-0.6B"),
@@ -183,6 +187,8 @@ ENUM_CASES = [
     ("EMBEDDING_DEVICE", ""),
     ("EMBEDDING_DTYPE", "bf16"),
     ("EMBEDDING_DTYPE", "AUTO"),
+    ("SPARSE_PROVIDER", "splade-v3"),
+    ("SPARSE_PROVIDER", "Neural_Sparse"),
     ("QDRANT_MODE", "cloud"),
     ("QDRANT_MODE", "Server"),
     ("VECTOR_STORE", "redis"),
@@ -222,10 +228,19 @@ def test_non_numeric_value_rejected(make_settings, field, value):
         ("EMBEDDING_DTYPE", "float16"),
         ("QDRANT_MODE", "local"),
         ("VECTOR_STORE", "memory"),
+        ("SPARSE_PROVIDER", "lexical"),
+        ("SPARSE_PROVIDER", "stub"),
     ],
 )
 def test_valid_enum_accepted(make_settings, field, value):
     assert getattr(make_settings(**{field: value}), field) == value
+
+
+def test_sparse_batch_size_upper_bound(make_settings):
+    """I2-T2: потолок ``SPARSE_BATCH_SIZE`` = 32 (logits по ~106k словарю)."""
+    assert make_settings(SPARSE_BATCH_SIZE=32).SPARSE_BATCH_SIZE == 32
+    with pytest.raises(ValidationError):
+        make_settings(SPARSE_BATCH_SIZE=33)
 
 
 # --------------------------------------------------------------------------- #
