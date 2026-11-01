@@ -1109,3 +1109,198 @@ class TestPayloadFallback:
         hits = store.search(_vector([1.0]), _filters(), top_k=5)
 
         assert [hit.chunk_id for hit in hits] == [point_id]
+
+
+# --------------------------------------------------------------------------- #
+# 10. Приёмка I3-T6: негативные и граничные сценарии (пп. 2.4.2–2.4.4,
+#     2.4.6, 2.4.10 постановки tester-I3-T6)
+# --------------------------------------------------------------------------- #
+class TestUpsertBeforeEnsureCollection:
+    """``upsert`` до ``ensure_collection`` — диагностика, а не автосоздание.
+
+    Поведение зафиксировано в docstring ``QdrantVectorStore.upsert``:
+    коллекция не создаётся «на лету» (F-2 — схему инициализирует только
+    composition root), отсутствие коллекции — ``VectorStoreUnavailableError``
+    с текстом ``collection is not created``.
+    """
+
+    def test_upsert_does_not_auto_create_collection(self) -> None:
+        client = QdrantClient(path=":memory:")
+        store = QdrantVectorStore(_settings(), client=client)
+
+        with pytest.raises(
+            VectorStoreUnavailableError, match="collection is not created"
+        ):
+            store.upsert([_point()])
+
+        # Ни коллекции, ни частичной записи: диагностика не имеет побочных
+        # эффектов (иначе кривой ENV «оживал» бы первой записью).
+        assert client.collection_exists(store._collection) is False
+
+
+class TestDeleteAndStatsIsolation:
+    """Пп. 2.4.3–2.4.4: пустой delete и чужая сессия не трогают состояние."""
+
+    def test_delete_without_matches_returns_zero_and_keeps_state(self) -> None:
+        store = _store()
+        store.ensure_collection()
+        store.upsert([_point(sequence=index) for index in range(3)])
+        before = [
+            hit.chunk_id
+            for hit in store.search(_vector([1.0]), _filters(), top_k=10)
+        ]
+
+        removed = store.delete(_filters(document_id="no-such-doc"))
+
+        assert removed == 0
+        assert store.stats(_filters()).points == 3
+        after = [
+            hit.chunk_id
+            for hit in store.search(_vector([1.0]), _filters(), top_k=10)
+        ]
+        assert after == before
+
+    def test_stats_in_foreign_session_returns_zero_and_keeps_source(self) -> None:
+        store = _store()
+        store.ensure_collection()
+        store.upsert([_point(sequence=index) for index in range(2)])
+        foreign = _filters(session_id="session-foreign")
+
+        assert store.stats(foreign).points == 0
+        assert store.search(_vector([1.0]), foreign, top_k=10) == []
+        assert (
+            store.search_hybrid(
+                _vector([1.0]), _sparse(a=1.0), foreign, top_k=10
+            )
+            == []
+        )
+        # Исходная сессия не задета «пустыми» запросами соседа.
+        assert store.stats(_filters()).points == 2
+
+
+class TestFilterNarrowing:
+    """П. 2.4.10: ``document_id``/``document_version``/``block_types`` сужают выдачу."""
+
+    def test_document_version_narrows_dense_hybrid_and_stats(self) -> None:
+        store = _store()
+        store.ensure_collection()
+        v1 = [
+            _point(sequence=0, payload={"document_version": 1}),
+            _point(sequence=1, payload={"document_version": 1}),
+        ]
+        v2 = _point(sequence=0, payload={"document_version": 2})
+        store.upsert(v1 + [v2])
+
+        first = _filters(document_version=1)
+        second = _filters(document_version=2)
+
+        assert store.stats(first).points == 2
+        assert store.stats(second).points == 1
+        assert {hit.chunk_id for hit in store.search(_vector([1.0]), first, 10)} == {
+            point.payload["chunk_id"] for point in v1
+        }
+        assert [
+            hit.chunk_id for hit in store.search(_vector([1.0]), second, 10)
+        ] == [v2.payload["chunk_id"]]
+        assert {
+            hit.chunk_id
+            for hit in store.search_hybrid(
+                _vector([1.0]), _sparse(a=1.0), first, top_k=10
+            )
+        } == {point.payload["chunk_id"] for point in v1}
+
+    def test_document_id_and_block_types_narrow_hybrid_and_stats(self) -> None:
+        store = _store()
+        store.ensure_collection()
+        target = _point(
+            sequence=0,
+            payload={"document_id": "doc-a", "block_type": "text"},
+        )
+        other_document = _point(
+            sequence=1,
+            payload={"document_id": "doc-b", "block_type": "text"},
+        )
+        other_block = _point(
+            sequence=2,
+            payload={"document_id": "doc-a", "block_type": "table"},
+        )
+        store.upsert([target, other_document, other_block])
+
+        both = _filters(document_id="doc-a", block_types=("text",))
+        assert store.stats(both).points == 1
+        assert [
+            hit.chunk_id
+            for hit in store.search_hybrid(
+                _vector([1.0]), _sparse(a=1.0), both, top_k=10
+            )
+        ] == [target.payload["chunk_id"]]
+        assert [
+            hit.chunk_id for hit in store.search(_vector([1.0]), both, 10)
+        ] == [target.payload["chunk_id"]]
+
+        # Каждое поле сужает независимо: document_id без block_types → 2 точки,
+        # block_types без document_id → 2 точки.
+        assert store.stats(_filters(document_id="doc-a")).points == 2
+        assert store.stats(_filters(block_types=("text",))).points == 2
+
+
+class TestHybridRrfValidation:
+    """П. 2.4.6: ``rrf_k <= 0`` — ``ConfigurationError`` без обращения к Qdrant."""
+
+    def test_non_positive_rrf_k_is_rejected_before_rpc(self) -> None:
+        client = _NoRpcClient()
+        store = QdrantVectorStore(_settings(), client=client)
+
+        with pytest.raises(ConfigurationError, match="rrf_k"):
+            store.search_hybrid(
+                _vector([1.0]),
+                _sparse(a=1.0),
+                _filters(),
+                top_k=5,
+                rrf_k=0,
+            )
+
+        # D-01: сейчас ``fuse_rrf`` вызывается после двух ``query_points``,
+        # поэтому список не пуст. Тест красный до исправления адаптера.
+        assert client.calls == []
+
+
+class TestCompositionLaziness:
+    """ТЕХ-9: импорт composition root не тянет ``qdrant_client``."""
+
+    def test_composition_import_does_not_import_qdrant_client(self) -> None:
+        code = (
+            "import sys\n"
+            "import rag_parser.api.composition as composition\n"
+            "if 'qdrant_client' in sys.modules:\n"
+            "    raise SystemExit('qdrant_client imported by composition')\n"
+            "if not hasattr(composition, 'get_services'):\n"
+            "    raise SystemExit('composition is broken')\n"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+
+
+class TestEnvironmentExamples:
+    """П. 2.3: qdrant — явный opt-in, примеры ENV и README согласованы."""
+
+    def test_env_example_enables_qdrant_explicitly(self) -> None:
+        example = (REPO_ROOT / "rag_parser" / ".env.example").read_text(
+            encoding="utf-8"
+        )
+
+        assert "VECTOR_STORE=qdrant" in example
+
+    def test_qdrant_readme_explains_memory_default(self) -> None:
+        readme = (REPO_ROOT / "deploy" / "qdrant" / "README.md").read_text(
+            encoding="utf-8"
+        )
+
+        assert "VECTOR_STORE=qdrant" in readme
+        assert "memory" in readme

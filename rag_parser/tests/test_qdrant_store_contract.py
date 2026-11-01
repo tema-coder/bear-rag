@@ -56,3 +56,73 @@ class TestQdrantStoreContract(VectorStoreContract):
             _settings(),
             client=QdrantClient(path=":memory:"),
         )
+
+
+def _contract_tests() -> list[str]:
+    """Имена тестов, объявленных самим миксином (не наследником)."""
+    return sorted(
+        name
+        for name, value in vars(VectorStoreContract).items()
+        if name.startswith("test_") and callable(value)
+    )
+
+
+class TestContractIsNotWeakened:
+    """Миксин один и тот же: Qdrant не подменяет и не пропускает его тесты.
+
+    Иначе «зелёный контракт» на Qdrant ничего не доказывал бы: наследник мог
+    переопределить тест, пометить его skip/xfail или сузить набор.
+    """
+
+    def test_qdrant_does_not_override_contract_tests(self) -> None:
+        for name in _contract_tests():
+            assert getattr(TestQdrantStoreContract, name) is getattr(
+                VectorStoreContract, name
+            ), f"contract test {name} is overridden by the Qdrant subclass"
+
+    def test_qdrant_has_no_skip_or_xfail_marks_on_contract(self) -> None:
+        own = vars(TestQdrantStoreContract)
+        forbidden = {"skip", "skipif", "xfail"}
+        for name in _contract_tests():
+            marks = getattr(getattr(TestQdrantStoreContract, name), "pytestmark", [])
+            names = {mark.name for mark in marks}
+            assert not (names & forbidden), (
+                f"contract test {name} is skipped/xfailed: {sorted(names & forbidden)}"
+            )
+            assert name not in own, f"contract test {name} is shadowed"
+
+    def test_same_suite_runs_on_both_backends(self) -> None:
+        # Локальный импорт: имя класса в модуле заставило бы pytest собрать
+        # InMemory-тесты второй раз.
+        from rag_parser.tests.test_inmemory_vector_store import TestInMemoryStore
+
+        contract = set(_contract_tests())
+        for test_class in (TestInMemoryStore, TestQdrantStoreContract):
+            present = {
+                name
+                for name in dir(test_class)
+                if name.startswith("test_")
+                and callable(getattr(test_class, name))
+            }
+            assert contract <= present, (
+                f"{test_class.__name__} misses contract tests: "
+                f"{sorted(contract - present)}"
+            )
+
+    def test_make_store_does_not_patch_adapter_behaviour(self) -> None:
+        """``make_store`` отдаёт настоящий адаптер, а не подменённое поведение."""
+        store = TestQdrantStoreContract().make_store()
+
+        assert type(store) is QdrantVectorStore
+        assert isinstance(store._client, QdrantClient)
+        for name in (
+            "ensure_collection",
+            "upsert",
+            "delete",
+            "search",
+            "search_hybrid",
+            "stats",
+        ):
+            # Метод порта — собственный метод класса, не обёртка из теста.
+            assert getattr(store, name).__func__ is getattr(QdrantVectorStore, name)
+            assert name not in vars(store), f"{name} is patched on the instance"
