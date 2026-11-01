@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 from uuid import UUID, uuid5
 
 import orjson
+import structlog
 
 from rag_parser.api.dependencies import get_parser
 from rag_parser.chunkers.hybrid import HybridRagChunker
@@ -422,6 +423,27 @@ def _stderr_logging(debug: bool) -> logging.Handler:
     return handler
 
 
+def _structlog_stderr() -> dict:
+    """Переводит structlog-события (``model_loaded`` и др.) в stderr (D-01).
+
+    ``api.observability.log_event`` пишет через ``structlog.get_logger``. В
+    CLI модуль ``rag_parser.main`` не импортируется, поэтому structlog
+    остаётся с дефолтным ``PrintLoggerFactory`` (stdout) и ломает контракт
+    «stdout — ровно один JSON». Возвращает прежнюю конфигурацию, чтобы
+    ``main`` восстановил её в ``finally`` (без глобального эффекта).
+    """
+    previous = structlog.get_config()
+    structlog.configure(
+        logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
+    )
+    return previous
+
+
+def _restore_structlog(previous: dict) -> None:
+    """Возвращает конфигурацию structlog, снятую :func:`_structlog_stderr`."""
+    structlog.configure(**previous)
+
+
 # --------------------------------------------------------------------------- #
 # Точка входа
 # --------------------------------------------------------------------------- #
@@ -445,12 +467,14 @@ def main(
 
     previous_level = logging.getLogger().level
     handler = _stderr_logging(args.debug)
+    previous_structlog = _structlog_stderr()
     try:
         payload = _run(args, services)
     except Exception as exc:  # noqa: BLE001 - граница CLI: любой сбой → код
         _report(exc, debug=args.debug)
         return _exit_code(exc)
     finally:
+        _restore_structlog(previous_structlog)
         logging.getLogger().removeHandler(handler)
         logging.getLogger().setLevel(previous_level)
 

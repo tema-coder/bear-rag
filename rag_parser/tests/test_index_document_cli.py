@@ -608,19 +608,23 @@ def test_qdrant_api_key_never_reaches_output(
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "D-01: structlog model_loaded пишет в stdout, ломая контракт "
-        "«ровно один JSON» у реального (не инжектированного) прогона"
-    ),
-)
+def test_main_restores_structlog_configuration(text_doc, capsys):
+    """D-01: stderr-перенаправление structlog не остаётся глобальным эффектом."""
+    import structlog
+
+    before = structlog.get_config()
+    exit_code = index_document.main([str(text_doc)], services=_build_services())
+    capsys.readouterr()
+
+    assert exit_code == 0
+    assert structlog.get_config()["logger_factory"] is before["logger_factory"]
+
+
 def test_real_cli_stdout_is_single_json_object(docx_files, tmp_path):
     """Ручная проба постановки: stub-ENV, реальный ``get_services()``, subprocess.
 
-    Контракт REQ-15: stdout парсится целиком как один JSON-объект. Сейчас
-    перед JSON печатаются события ``model_loaded`` (structlog по умолчанию
-    пишет в stdout), поэтому ``json.loads`` падает на втором объекте.
+    Контракт REQ-15: stdout парсится целиком как один JSON-объект. События
+    ``model_loaded`` (structlog) пишутся в stderr, а не перед JSON (D-01).
     """
     path = docx_files["docx_headings"]
     env = {
@@ -650,3 +654,4 @@ def test_real_cli_stdout_is_single_json_object(docx_files, tmp_path):
     payload = json.loads(completed.stdout)
     assert set(payload) == {"parse", "index", "search"}
     assert payload["index"]["indexed"] > 0
+    assert "model_loaded" not in completed.stdout
