@@ -18,7 +18,9 @@
 7. реранк — только при ``use_rerank and hits and reranker is not None``
    (REQ-25: при ``use_rerank=False`` модель не грузится и не вызывается);
    нефинитный скор реранкера (``nan``/``inf``) приводится к ``0.0``;
-8. сортировка по ``score`` по убыванию, тай-брейк ``chunk_id`` по возрастанию;
+8. санитизация **всех** компонентных скоров (``nan``/``inf`` → ``0.0``,
+   ``None`` остаётся ``None``) и сортировка по ``score`` по убыванию,
+   тай-брейк ``chunk_id`` по возрастанию;
 9. результат с фактическими лимитами и пятью таймингами.
 
 Публичный вход use case-а — :meth:`SearchService.search` (REQ-12);
@@ -26,6 +28,9 @@
 
 ``score`` хита — ``rerank_score`` после реранка и ``rrf_score`` без него;
 ``score`` всегда конечен (нефинитные значения схлопываются в ``0.0``).
+Компоненты ``dense_score``/``sparse_score``/``rrf_score``/``rerank_score``
+тоже санируются, поэтому ``json.dumps(..., allow_nan=False)`` на сериализованном
+результате не падает (задел для I4).
 Payload и фильтры не мутируются (REQ-22), хиты — frozen tuple.
 
 Модуль зависит только от stdlib и ``core``: импорт не тянет ``torch``,
@@ -81,6 +86,14 @@ RERANK_CANDIDATES_MAX: Final[int] = 200
 
 #: Поля обязательного скоупа: без них выдача может стать межтенантной.
 _SCOPE_FIELDS: Final[tuple[str, ...]] = ("session_id", "tenant_id", "space_id")
+
+#: Компонентные скоры хита: каждый обязан быть конечным или ``None``.
+_SCORE_FIELDS: Final[tuple[str, ...]] = (
+    "dense_score",
+    "sparse_score",
+    "rrf_score",
+    "rerank_score",
+)
 
 
 def _check_query(query: Any) -> None:
@@ -189,12 +202,71 @@ def _finite_score(score: Any, *, role: str) -> float:
         number = float(score)
     except (TypeError, ValueError) as exc:
         raise ConfigurationError(
-            f"reranker returned a non-numeric {role}: {score!r}"
+            f"port returned a non-numeric {role}: {score!r}"
         ) from exc
     if not math.isfinite(number):
         logger.warning("non-finite %s collapsed to 0.0: %r", role, score)
         return 0.0
     return number
+
+
+def _hit_score(hit: SearchHit) -> float:
+    """Итоговый ``score`` хита без реранка (REQ-12).
+
+    Источник истины — ``rrf_score``: адаптер вправе вернуть собственный
+    ``score`` (нативная фузия, ветка dense), и он не должен протечь в ответ.
+    Если RRF-скоринга нет (``rrf_score is None``) или хит уже несёт
+    ``rerank_score``, берётся ``score`` как есть — но всё равно через
+    :func:`_finite_score`, чтобы ``nan``/``inf`` не утекли.
+    """
+    source = (
+        hit.rrf_score
+        if hit.rrf_score is not None and hit.rerank_score is None
+        else hit.score
+    )
+    return _finite_score(source, role="score")
+
+
+#: Сентинел: «поле не переопределяется» (``None`` — валидное значение скора).
+_KEEP: Final[object] = object()
+
+
+def _sanitize_hit(
+    hit: SearchHit,
+    *,
+    score: float,
+    rerank_score: Any = _KEEP,
+) -> SearchHit:
+    """Новый хит, у которого все компонентные скоры конечны (REQ-12).
+
+    ``nan``/``inf``/``-inf`` в ``dense_score``/``sparse_score``/``rrf_score``/
+    ``rerank_score`` схлопываются в ``0.0``: иначе они утекли бы в ответ API и
+    уронили бы ``json.dumps(..., allow_nan=False)`` на транспорте (I4).
+    ``None`` сохраняется — «компоненты нет» это сигнал для API, а не «ноль».
+
+    Входной хит не мутируется (REQ-22): возвращается копия через
+    :func:`dataclasses.replace`; ``payload`` переиспользуется по ссылке.
+
+    Args:
+        hit: хит из хранилища (или уже переранжированный).
+        score: итоговый скор хита; вычислен вызывающим и конечен.
+        rerank_score: скор реранкера для этого хита (переопределяет поле
+            ``hit.rerank_score``); :data:`_KEEP` — не переопределять
+            (ветка без реранка).
+
+    Returns:
+        Новый :class:`SearchHit` с конечными компонентами.
+    """
+    overrides: Mapping[str, Any] = (
+        {} if rerank_score is _KEEP else {"rerank_score": rerank_score}
+    )
+    components = {}
+    for field in _SCORE_FIELDS:
+        value = overrides.get(field, getattr(hit, field))
+        components[field] = (
+            None if value is None else _finite_score(value, role=field)
+        )
+    return replace(hit, score=score, **components)
 
 
 def _passage(payload: Mapping[str, Any]) -> str:
@@ -274,8 +346,9 @@ class SearchService:
 
         Returns:
             :class:`SearchResult` с хитами и фактическими лимитами.
-            ``score`` каждого хита конечен; нефинитный скор реранкера
-            приведён к ``0.0``.
+            ``score`` каждого хита конечен; ``nan``/``inf`` в любом из
+            компонентов (``dense_score``/``sparse_score``/``rrf_score``/
+            ``rerank_score``) приведены к ``0.0``, ``None`` сохранён.
 
         Raises:
             InvalidQueryError: запрос пуст/не строка/длиннее лимита.
@@ -346,16 +419,11 @@ class SearchService:
                 _finite_score(score, role="rerank_score") for score in scores
             ]
             hits: List[SearchHit] = [
-                replace(hit, score=rerank_score, rerank_score=rerank_score)
+                _sanitize_hit(hit, score=rerank_score, rerank_score=rerank_score)
                 for hit, rerank_score in zip(candidates, validated)
             ]
         else:
-            hits = [
-                replace(hit, score=_finite_score(hit.rrf_score, role="rrf_score"))
-                if hit.rrf_score is not None and hit.rerank_score is None
-                else hit
-                for hit in found
-            ]
+            hits = [_sanitize_hit(hit, score=_hit_score(hit)) for hit in found]
 
         hits.sort(key=lambda hit: (-hit.score, hit.chunk_id))
         selected = tuple(hits[:actual_top_k])

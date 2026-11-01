@@ -18,19 +18,24 @@
 10. иммутабельность фильтров, payload и хитов;
 11. детерминизм (тай-брейк ``chunk_id``) и источник ``score`` = ``rrf_score``
     независимо от того, что вернуло хранилище (группа добавлена tester-I3-T5).
+
+Дополнительно (coder-I3-T5b/c): нефинитные лимиты, нефинитные/``None``
+компонентные скоры (``json.dumps(..., allow_nan=False)``) и имя публичного
+метода.
 """
 
 from __future__ import annotations
 
 import copy
 import dataclasses
+import json
 import math
 import subprocess
 import sys
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from uuid import UUID, uuid5
 
 import pytest
@@ -1075,7 +1080,242 @@ class TestNonFiniteScores:
 
 
 # --------------------------------------------------------------------------- #
-# 14. Имя метода по ТЗ (coder-I3-T5b)
+# 14. Санитизация всех компонентных скоров хита (coder-I3-T5c)
+# --------------------------------------------------------------------------- #
+
+#: Четыре компонентных скора хита (``SearchHit``).
+_COMPONENT_FIELDS = ("dense_score", "sparse_score", "rrf_score", "rerank_score")
+
+#: Финитные значения по умолчанию: при подмене одного компонента остальные
+#: обязаны остаться как есть (санитизация не должна их обнулять).
+_FINITE_COMPONENTS: Dict[str, float] = {
+    "dense_score": 0.75,
+    "sparse_score": 0.5,
+    "rrf_score": 0.03,
+    "rerank_score": 0.25,
+}
+
+
+class ComponentScoresStore(RecordingStore):
+    """Хранилище, подменяющее компоненты хитов заданными значениями.
+
+    Сначала считается настоящий гибридный поиск (``InMemoryVectorStore``), а
+    затем у каждого хита переопределяются компоненты — так проверяется, что
+    сервис санирует то, что реально вернул адаптер (``nan``/``inf``/``None``),
+    не полагаясь на «честные» скоры in-memory реализации.
+    """
+
+    def __init__(self, settings: SimpleNamespace, **scores: Any) -> None:
+        super().__init__(settings)
+        self._scores = dict(scores)
+        #: Хиты ровно в том виде, в котором их получил сервис (для REQ-22).
+        self.issued: List[SearchHit] = []
+
+    def search_hybrid(
+        self,
+        dense: Sequence[float],
+        sparse: SparseVector,
+        filters: RetrievalFilters,
+        top_k: int,
+        prefetch: int = 50,
+        rrf_k: int = 60,
+    ) -> List[SearchHit]:
+        hits = super().search_hybrid(
+            dense, sparse, filters, top_k, prefetch=prefetch, rrf_k=rrf_k
+        )
+        self.issued = [dataclasses.replace(hit, **self._scores) for hit in hits]
+        return list(self.issued)
+
+
+#: Короткие имена для читаемых вызовов ``_component_service``.
+_COMPONENT_ALIASES: Dict[str, str] = {
+    "dense": "dense_score",
+    "sparse": "sparse_score",
+    "rrf": "rrf_score",
+    "rerank": "rerank_score",
+}
+
+
+def _component_service(
+    *,
+    reranker: Optional[Reranker] = None,
+    **scores: Any,
+) -> Tuple[SearchService, ComponentScoresStore]:
+    """Сервис на ``ComponentScoresStore`` с подменёнными компонентами."""
+    normalized = {
+        _COMPONENT_ALIASES.get(key, key): value for key, value in scores.items()
+    }
+    settings = _settings()
+    store = ComponentScoresStore(settings, **normalized)
+    store.upsert(_three_points())
+    service = SearchService(
+        FakeEmbeddingProvider(),
+        FakeSparseEncoder(),
+        reranker,
+        store,
+        settings,
+    )
+    return service, store
+
+
+def _scoped_filters() -> RetrievalFilters:
+    return RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
+
+
+def _result_as_dict(result: SearchResult) -> Dict[str, Any]:
+    """Сериализуемое представление результата (как отдал бы транспорт I4)."""
+    return {
+        "query": result.query,
+        "top_k": result.top_k,
+        "prefetch": result.prefetch,
+        "rerank_candidates": result.rerank_candidates,
+        "use_rerank": result.use_rerank,
+        "timings": dataclasses.asdict(result.timings),
+        "hits": [
+            {
+                "chunk_id": hit.chunk_id,
+                "score": hit.score,
+                "dense_score": hit.dense_score,
+                "sparse_score": hit.sparse_score,
+                "rrf_score": hit.rrf_score,
+                "rerank_score": hit.rerank_score,
+                "payload": hit.payload,
+            }
+            for hit in result.hits
+        ],
+    }
+
+
+class TestComponentScoreSanitization:
+    """REQ-12: ``nan``/``inf`` в любом компоненте → ``0.0``; ``None`` — ``None``."""
+
+    def test_all_non_finite_components_become_zero(self) -> None:
+        service, _store = _component_service(
+            dense=float("nan"),
+            sparse=float("inf"),
+            rrf=float("-inf"),
+            score=float("-inf"),
+        )
+
+        result = service.search(QUERY, _scoped_filters())
+
+        assert result.hits, "хранилище должно вернуть хиты"
+        for hit in result.hits:
+            assert hit.dense_score == 0.0
+            assert hit.sparse_score == 0.0
+            assert hit.rrf_score == 0.0
+            assert hit.rerank_score is None
+            assert math.isfinite(hit.score)
+            assert hit.score == 0.0
+        assert [hit.chunk_id for hit in result.hits] == ["a", "b", "c"]
+        json.dumps(_result_as_dict(result), allow_nan=False)
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("dense_score", float("nan")),
+            ("dense_score", float("-inf")),
+            ("sparse_score", float("inf")),
+            ("sparse_score", float("-inf")),
+            ("rrf_score", float("nan")),
+            ("rrf_score", float("-inf")),
+            ("rerank_score", float("nan")),
+            ("rerank_score", float("inf")),
+        ],
+    )
+    def test_single_non_finite_component_is_sanitized(
+        self, field: str, value: float
+    ) -> None:
+        """Каждый компонент санируется отдельно: остальные не обнуляются."""
+        scores = {key: val for key, val in _FINITE_COMPONENTS.items() if key != field}
+        scores[field] = value
+        service, _store = _component_service(**scores)
+
+        result = service.search(QUERY, _scoped_filters())
+
+        assert result.hits
+        for hit in result.hits:
+            assert getattr(hit, field) == 0.0, f"{field} не санирован"
+            for other in _COMPONENT_FIELDS:
+                if other == field:
+                    continue
+                other_value = getattr(hit, other)
+                if other_value is not None:
+                    assert other_value != 0.0, f"{other} обнулён вместе с {field}"
+            assert math.isfinite(hit.score)
+        json.dumps(_result_as_dict(result), allow_nan=False)
+
+    def test_none_components_stay_none(self) -> None:
+        service, _store = _component_service(
+            dense=None, sparse=None, rrf=None, rerank=None, score=0.25
+        )
+
+        result = service.search(QUERY, _scoped_filters())
+
+        assert result.hits
+        for hit in result.hits:
+            assert hit.dense_score is None
+            assert hit.sparse_score is None
+            assert hit.rrf_score is None
+            assert hit.rerank_score is None
+            assert hit.score == 0.25
+        assert [hit.chunk_id for hit in result.hits] == ["a", "b", "c"]
+        json.dumps(_result_as_dict(result), allow_nan=False)
+
+    def test_rerank_branch_sanitizes_other_components(self) -> None:
+        """Реранк обнуляет ``nan``/``inf`` в остальных компонентах, ``score`` конечен."""
+        service, _store = _component_service(
+            reranker=FixedScoresReranker([float("nan"), 1.0, float("inf")]),
+            dense=float("nan"),
+            sparse=float("inf"),
+            rrf=float("-inf"),
+            score=float("inf"),
+        )
+
+        result = service.search(QUERY, _scoped_filters())
+
+        # RRF-порядок кандидатов — a, c, b; скоры реранкера: nan→0.0 (a),
+        # 1.0 (c), inf→0.0 (b). Порядок: c, затем a и b по chunk_id.
+        assert [hit.chunk_id for hit in result.hits] == ["c", "a", "b"]
+        assert [hit.rerank_score for hit in result.hits] == [1.0, 0.0, 0.0]
+        for hit in result.hits:
+            assert hit.dense_score == 0.0
+            assert hit.sparse_score == 0.0
+            assert hit.rrf_score == 0.0
+            assert math.isfinite(hit.score)
+        json.dumps(_result_as_dict(result), allow_nan=False)
+
+    def test_non_numeric_component_is_rejected(self) -> None:
+        service, _store = _component_service(dense="не число")
+
+        with pytest.raises(ConfigurationError):
+            service.search(QUERY, _scoped_filters())
+
+    def test_store_hits_are_not_mutated(self) -> None:
+        """REQ-22: санитизация не меняет объекты, отданные хранилищем."""
+        service, store = _component_service(
+            dense=float("nan"),
+            sparse=float("inf"),
+            rrf=float("-inf"),
+            score=float("-inf"),
+        )
+
+        result = service.search(QUERY, _scoped_filters())
+
+        assert store.issued, "хранилище должно вернуть хиты"
+        for original in store.issued:
+            assert math.isnan(original.dense_score)  # type: ignore[arg-type]
+            assert original.sparse_score == float("inf")
+            assert original.rrf_score == float("-inf")
+            assert original.score == float("-inf")
+        sanitized = {hit.chunk_id: hit for hit in result.hits}
+        for original in store.issued:
+            assert sanitized[original.chunk_id] is not original
+            assert sanitized[original.chunk_id].payload is original.payload
+
+
+# --------------------------------------------------------------------------- #
+# 15. Имя метода по ТЗ (coder-I3-T5b)
 # --------------------------------------------------------------------------- #
 
 
