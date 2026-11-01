@@ -408,6 +408,59 @@ class TestNeuralSparseFormula:
             NeuralSparseEncoder(make_settings(), provider="bge_m3")
 
 
+class TestSparseBatching:
+    """REQ-20: ``SPARSE_BATCH_SIZE`` и адресная ошибка батча.
+
+    ``_forward_batch`` подменяется, поэтому веса не нужны: проверяется
+    именно нарезка входа и текст ошибки при сбое конкретного батча.
+    """
+
+    def test_encode_batch_splits_by_batch_size(self, make_settings, monkeypatch):
+        settings = make_settings(SPARSE_PROVIDER="neural_sparse", SPARSE_BATCH_SIZE=2)
+        encoder = NeuralSparseEncoder(settings, provider="neural_sparse")
+        calls: list = []
+
+        monkeypatch.setattr(encoder, "_load", lambda: None)
+
+        def fake_forward(texts, max_tokens, top_terms):  # noqa: ANN001, ARG001
+            calls.append(list(texts))
+            return [SparseVector((1,), (1.0,)) for _ in texts]
+
+        monkeypatch.setattr(encoder, "_forward_batch", fake_forward)
+
+        texts = ["t1", "t2", "t3", "t4", "t5"]
+        vectors = encoder.encode_batch(texts)
+
+        assert [len(batch) for batch in calls] == [2, 2, 1]
+        assert len(vectors) == len(texts)
+        # Порядок батчей = порядок входа (батчи не перемешиваются).
+        assert [item for batch in calls for item in batch] == texts
+
+    def test_batch_failure_names_batch_and_model(self, make_settings, monkeypatch):
+        settings = make_settings(SPARSE_PROVIDER="neural_sparse", SPARSE_BATCH_SIZE=2)
+        encoder = NeuralSparseEncoder(settings, provider="neural_sparse")
+        calls: list = []
+
+        monkeypatch.setattr(encoder, "_load", lambda: None)
+
+        def failing_forward(texts, max_tokens, top_terms):  # noqa: ANN001, ARG001
+            calls.append(list(texts))
+            if len(calls) == 2:
+                raise RuntimeError("CUDA out of memory")
+            return [SparseVector((1,), (1.0,)) for _ in texts]
+
+        monkeypatch.setattr(encoder, "_forward_batch", failing_forward)
+
+        with pytest.raises(ModelUnavailableError) as excinfo:
+            encoder.encode_batch(["a", "b", "c", "d"])
+
+        message = str(excinfo.value)
+        assert "batch 2" in message
+        assert settings.SPARSE_MODEL_NAME in message
+        assert excinfo.value.role == "sparse"
+        assert excinfo.value.model_name == settings.SPARSE_MODEL_NAME
+
+
 class TestNeuralSparseLoading:
     """Пути загрузки без весов: ошибки и статический ``idf.json``."""
 

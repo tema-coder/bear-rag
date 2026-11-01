@@ -324,6 +324,70 @@ def test_dtype_resolution_auto_and_explicit() -> None:
         _resolve_dtype(Settings(EMBEDDING_DTYPE="float16"), "cpu")
 
 
+# --------------------------------------------------------------------------- #
+# REQ-4: pooling по attention_mask и L2-нормализация
+# --------------------------------------------------------------------------- #
+
+
+def test_last_token_pool_handles_both_padding_sides() -> None:
+    """Пулинг = ``attention_mask.sum(-1) - 1`` (right) / ``-1`` (left).
+
+    ``hidden[:, -1]`` без проверки стороны padding даёт ``pad``-токен при
+    правом padding — именно этот случай ловит тест.
+    """
+    torch = pytest.importorskip("torch")
+    from rag_parser.infrastructure.embeddings.qwen3.provider import _last_token_pool
+
+    hidden = torch.arange(1.0, 13.0).reshape(2, 3, 2)  # (B=2, T=3, dim=2)
+
+    right_mask = torch.tensor([[1, 1, 0], [1, 0, 0]])
+    pooled_right = _last_token_pool(hidden, right_mask, torch)
+    assert pooled_right.tolist() == hidden[[0, 1], [1, 0]].tolist()
+
+    left_mask = torch.tensor([[0, 1, 1], [0, 0, 1]])
+    pooled_left = _last_token_pool(hidden, left_mask, torch)
+    assert pooled_left.tolist() == hidden[:, -1].tolist()
+
+
+def test_encode_batch_normalizes_l2_in_float32() -> None:
+    """REQ-4: вектор единичной L2-нормы, нормализация в fp32."""
+    torch = pytest.importorskip("torch")
+    import types
+
+    class _Encoding(dict):
+        def to(self, device):  # noqa: ANN001, D401 - duck typing BatchEncoding
+            return self
+
+    class _Tokenizer:
+        def __call__(self, texts, **kwargs):  # noqa: ANN001, ANN003
+            del kwargs
+            ids = torch.tensor([[10, 11, 12]] * len(texts), dtype=torch.long)
+            return _Encoding(input_ids=ids, attention_mask=torch.ones_like(ids))
+
+    class _Model:
+        device = torch.device("cpu")
+
+        def __call__(self, **kwargs):  # noqa: ANN003
+            batch = kwargs["input_ids"].shape[0]
+            hidden = torch.tensor(
+                [[[1.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 4.0]]],
+                dtype=torch.float16,
+            ).repeat(batch, 1, 1)
+            return types.SimpleNamespace(last_hidden_state=hidden)
+
+    provider = Qwen3EmbeddingProvider(Settings())
+    provider._tokenizer = _Tokenizer()
+    provider._model = _Model()
+
+    vectors = provider._encode_batch(["a", "b"], max_tokens=8)
+
+    assert len(vectors) == 2
+    for vector in vectors:
+        assert vector == pytest.approx([0.0, 0.0, 1.0], abs=1e-6)
+        norm = sum(value * value for value in vector) ** 0.5
+        assert norm == pytest.approx(1.0, abs=1e-6)
+
+
 def test_stub_has_no_implicit_fallback(monkeypatch) -> None:
     """Ошибка qwen3 не подменяется stub-провайдером (REQ-10)."""
     monkeypatch.setitem(sys.modules, "torch", None)
