@@ -11,14 +11,18 @@
 * :func:`fuse_rrf` — единственная реализация RRF (A.5);
 * :class:`InMemoryVectorStore` — реализация порта ``VectorStore`` без
   внешних зависимостей (REQ-10);
+* :class:`QdrantVectorStore` — реализация на Qdrant (I3-T2); экспортируется
+  **лениво** (PEP 562), чтобы импорт пакета не тянул ``qdrant_client``;
 * :func:`build_vector_store` — выбор бэкенда по ``VECTOR_STORE``
-  (``memory``; ``qdrant``/иное — ``ConfigurationError`` без fallback).
+  (``memory``/``qdrant``; иное — ``ConfigurationError`` без fallback).
 
 Импорт пакета не тянет ``torch``/``transformers``/``numpy``/``qdrant_client``:
 всё, что импортируется здесь, — stdlib и ``rag_parser.core`` (TECH-9, AC-6).
 """
 
 from __future__ import annotations
+
+from typing import Any
 
 from rag_parser.infrastructure.vector_store.filters import (
     SCOPE_FIELDS,
@@ -52,6 +56,7 @@ __all__ = [
     "PAYLOAD_INDEXES",
     "PAYLOAD_KEYS",
     "PAYLOAD_SCHEMA_TYPES",
+    "QdrantVectorStore",
     "REQUIRED_PAYLOAD_KEYS",
     "SCOPE_FIELDS",
     "SPARSE_VECTOR_NAME",
@@ -65,3 +70,30 @@ __all__ = [
     "matches",
     "missing_required_keys",
 ]
+
+#: Имена, которые доступны только через ``__getattr__`` (PEP 562): их модуль
+#: не импортирует, чтобы ``import rag_parser.infrastructure.vector_store`` не
+#: тянул ``qdrant_client`` (TECH-9, AC-6). Первый доступ импортирует адаптер и
+#: кэширует результат в ``globals()``.
+_LAZY_EXPORTS = frozenset({"QdrantVectorStore"})
+
+
+def __getattr__(name: str) -> Any:
+    """Ленивый экспорт ``QdrantVectorStore`` (PEP 562).
+
+    Raises:
+        AttributeError: имя не из ленивого набора — обычное поведение модуля.
+    """
+    if name in _LAZY_EXPORTS:
+        from rag_parser.infrastructure.vector_store import qdrant as _qdrant
+
+        value = getattr(_qdrant, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    """``dir()`` показывает и ленивые имена (иначе IDE/REPL их не видят)."""
+    return sorted(set(globals()) | _LAZY_EXPORTS)
+

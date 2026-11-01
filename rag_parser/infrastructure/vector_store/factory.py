@@ -3,18 +3,21 @@
 Правила (REQ-10, REQ-13):
 
 * ``memory`` → :class:`InMemoryVectorStore` (офлайн-тесты/локальный контур);
-* ``qdrant`` → :class:`ConfigurationError`: ветка ``QdrantVectorStore``
-  появится в I3-T2, до этого тихого переключения на memory **нет**;
+* ``qdrant`` → :class:`QdrantVectorStore`: клиент строится по ``QDRANT_MODE``
+  (``local`` — ``QDRANT_LOCAL_PATH`` или ``:memory:``, ``server`` — REST);
 * любое иное значение → :class:`ConfigurationError` (никакого fallback:
   опечатка в ENV не должна незаметно менять бэкенд).
 
 Значение читается через ``getattr(settings_or_singleton, "VECTOR_STORE",
-"memory")``: новое поле в ``Settings`` здесь не добавляется (это делает
-I3-T2 вместе с Qdrant-ветвью), а объект без атрибута (тестовый конфиг,
-CLI) получает безопасный ``memory``.
+"memory")``: объект без атрибута (тестовый конфиг, CLI) получает безопасный
+``memory``.
 
-Модуль зависит только от ``core`` и ``InMemoryVectorStore``: импорт не тянет
-``torch``/``transformers``/``numpy``/``qdrant_client`` (TECH-9, REQ-24).
+**F-2:** ``ensure_collection()`` здесь **не** вызывается — единственная точка
+инициализации схемы — ``api/composition.get_services()``.
+
+Модуль не импортирует ``qdrant_client`` на уровне модуля (TECH-9, REQ-24):
+ветка ``qdrant`` импортирует адаптер внутри функции, поэтому импорт пакета
+(и health-check) не тянет клиент Qdrant.
 """
 
 from __future__ import annotations
@@ -27,11 +30,30 @@ from rag_parser.infrastructure.vector_store.memory import InMemoryVectorStore
 
 __all__ = ["build_vector_store"]
 
-#: Бэкенд в памяти процесса: единственный доступный в MVP (I3-T1).
+#: Бэкенд в памяти процесса: офлайн-тесты и локальный контур.
 MEMORY: Final[str] = "memory"
 
-#: Qdrant-бэкенд: зарезервированное значение, реализация — I3-T2.
+#: Qdrant-бэкенд (I3-T2): local/sparse/IDF, Docker для тестов не нужен.
 QDRANT: Final[str] = "qdrant"
+
+
+def _build_qdrant(settings: Any) -> VectorStore:
+    """Собирает ``QdrantVectorStore`` и клиент по ``QDRANT_MODE``.
+
+    Импорт адаптера локальный: ``qdrant_client`` не должен тянуться при
+    импорте пакета хранилища (TECH-9). ``ensure_collection`` не вызывается —
+    это делает composition root (F-2).
+    """
+    from rag_parser.infrastructure.vector_store.qdrant import (
+        QdrantVectorStore,
+        create_client,
+    )
+
+    return QdrantVectorStore(
+        settings,
+        client=create_client(settings),
+        collection=getattr(settings, "QDRANT_COLLECTION", None),
+    )
 
 
 def build_vector_store(settings: Any | None = None) -> VectorStore:
@@ -45,11 +67,12 @@ def build_vector_store(settings: Any | None = None) -> VectorStore:
             health-check, который собирает настройки сам).
 
     Returns:
-        :class:`InMemoryVectorStore` для ``memory``.
+        :class:`InMemoryVectorStore` для ``memory``;
+        :class:`QdrantVectorStore` для ``qdrant``.
 
     Raises:
-        ConfigurationError: ``VECTOR_STORE=qdrant`` (ветка ещё не реализована)
-            или неизвестное значение. Сообщение содержит только значение
+        ConfigurationError: неизвестное значение ``VECTOR_STORE`` или
+            ``QDRANT_MODE`` (без fallback). Сообщение содержит только значение
             переменной, без секретов.
     """
     if settings is None:
@@ -63,7 +86,7 @@ def build_vector_store(settings: Any | None = None) -> VectorStore:
     if name == MEMORY:
         return InMemoryVectorStore(source)
     if name == QDRANT:
-        raise ConfigurationError("VECTOR_STORE=qdrant is not available yet (I3-T2)")
+        return _build_qdrant(source)
     raise ConfigurationError(
         f"unknown VECTOR_STORE {name!r}; expected one of: {MEMORY}, {QDRANT}"
     )
