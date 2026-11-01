@@ -63,6 +63,7 @@ from rag_parser.infrastructure.vector_store import factory as store_factory  # n
 from rag_parser.infrastructure.vector_store import qdrant as qdrant_module  # noqa: E402
 from rag_parser.infrastructure.vector_store.qdrant import (  # noqa: E402
     QdrantVectorStore,
+    UPSERT_BATCH_SIZE,
     _to_filter,
     create_client,
 )
@@ -239,6 +240,41 @@ class _FailingMethodClient:
                 raise self._error
 
             return _raise
+        return getattr(self._inner, name)
+
+
+class _RecordingUpsertClient:
+    """Прокси над реальным клиентом: запоминает пачки ``upsert`` (AC-8)."""
+
+    def __init__(self, inner: QdrantClient) -> None:
+        self._inner = inner
+        self.upsert_batches: list[list] = []
+
+    def upsert(self, collection_name, *, points=None, **kwargs):
+        batch = list(points or [])
+        self.upsert_batches.append(batch)
+        return self._inner.upsert(collection_name, points=batch, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+class _FailingUpsertCallClient:
+    """Прокси, падающий на N-м вызове ``upsert`` (частичная запись)."""
+
+    def __init__(self, inner: QdrantClient, fail_on_call: int, error: BaseException) -> None:
+        self._inner = inner
+        self._fail_on = fail_on_call
+        self._error = error
+        self.calls = 0
+
+    def upsert(self, collection_name, *, points=None, **kwargs):
+        self.calls += 1
+        if self.calls == self._fail_on:
+            raise self._error
+        return self._inner.upsert(collection_name, points=list(points or []), **kwargs)
+
+    def __getattr__(self, name: str):
         return getattr(self._inner, name)
 
 
@@ -661,6 +697,118 @@ class TestUpsert:
         assert hits[0].payload["text"] == "текст"
         assert hits[0].payload["nested"]["tags"] == ["a"]
         assert hits[0].payload["chunk_id"] == snapshot
+
+
+# --------------------------------------------------------------------------- #
+# 7b. Батчирование upsert (AC-8: серверный лимит запроса ~32 МБ)
+# --------------------------------------------------------------------------- #
+class TestUpsertBatching:
+    """Точки уходят пачками ``UPSERT_BATCH_SIZE``, счётчик — по уникальным id."""
+
+    def test_large_batch_is_split_into_rpc_calls(self) -> None:
+        client = _RecordingUpsertClient(QdrantClient(path=":memory:"))
+        store = QdrantVectorStore(_settings(), client=client)
+        store.ensure_collection()
+        points = [_point(sequence=index) for index in range(200)]
+
+        indexed = store.upsert(points)
+
+        assert indexed == 200
+        expected_calls = -(-200 // UPSERT_BATCH_SIZE)
+        assert expected_calls >= 4
+        assert len(client.upsert_batches) == expected_calls
+        # Ни одна пачка не превышает лимит, ни одна точка не потеряна.
+        assert all(len(batch) <= UPSERT_BATCH_SIZE for batch in client.upsert_batches)
+        assert sum(len(batch) for batch in client.upsert_batches) == 200
+        assert store.stats(_filters()).points == 200
+        assert len(store.search(_vector([1.0]), _filters(), top_k=200)) == 200
+
+    def test_duplicates_inside_and_between_batches_count_once(self) -> None:
+        client = _RecordingUpsertClient(QdrantClient(path=":memory:"))
+        store = QdrantVectorStore(_settings(), client=client)
+        store.ensure_collection()
+        unique_ids = [uuid.uuid4() for _ in range(150)]
+        first = [
+            _point(point_id=point_id, sequence=index, payload={"text": "старый"})
+            for index, point_id in enumerate(unique_ids)
+        ]
+        # Повтор первых 40 id: дедупликация идёт до батчинга, поэтому эти
+        # дубликаты «пересекают» границу первой пачки, но не создают записей.
+        repeats = [
+            _point(point_id=point_id, sequence=index, payload={"text": "новый"})
+            for index, point_id in enumerate(unique_ids[:40])
+        ]
+
+        indexed = store.upsert(first + repeats)
+
+        assert indexed == 150
+        assert len(client.upsert_batches) == -(-150 // UPSERT_BATCH_SIZE)
+        assert sum(len(batch) for batch in client.upsert_batches) == 150
+        assert store.stats(_filters()).points == 150
+        hits = store.search(_vector([1.0]), _filters(), top_k=200)
+        assert len(hits) == 150
+        # Последнее вхождение побеждает (REQ-8: повторный upsert перезаписывает).
+        repeated_ids = {str(point_id) for point_id in unique_ids[:40]}
+        texts = {
+            hit.payload["chunk_id"]: hit.payload["text"]
+            for hit in hits
+            if hit.payload["chunk_id"] in repeated_ids
+        }
+        assert texts and set(texts.values()) == {"новый"}
+
+    def test_failure_on_second_batch_is_sanitized_and_partial(self) -> None:
+        inner = QdrantClient(path=":memory:")
+        client = _FailingUpsertCallClient(
+            inner,
+            fail_on_call=2,
+            error=ResponseHandlingException("http://user:pass@host:6333"),
+        )
+        store = QdrantVectorStore(_settings(), client=client)
+        store.ensure_collection()
+        points = [_point(sequence=index) for index in range(130)]
+
+        with pytest.raises(VectorStoreUnavailableError) as excinfo:
+            store.upsert(points)
+
+        message = str(excinfo.value)
+        for secret in ("http", "user", "pass", "host", "6333", "api_key"):
+            assert secret not in message
+        assert "upsert failed" in message
+        assert excinfo.value.__cause__ is None
+        # Частичная запись документирована: первая пачка закоммичена, вторая нет.
+        assert client.calls == 2
+        assert store.stats(_filters()).points == UPSERT_BATCH_SIZE
+
+        # Идемпотентность (REQ-8): повторный upsert досылает остаток.
+        store._client = inner
+        assert store.upsert(points) == 130
+        assert store.stats(_filters()).points == 130
+
+    def test_exact_batch_boundary_uses_single_call(self) -> None:
+        client = _RecordingUpsertClient(QdrantClient(path=":memory:"))
+        store = QdrantVectorStore(_settings(), client=client)
+        store.ensure_collection()
+        points = [_point(sequence=index) for index in range(UPSERT_BATCH_SIZE)]
+
+        assert store.upsert(points) == UPSERT_BATCH_SIZE
+        assert len(client.upsert_batches) == 1
+
+    def test_one_extra_point_adds_second_call(self) -> None:
+        client = _RecordingUpsertClient(QdrantClient(path=":memory:"))
+        store = QdrantVectorStore(_settings(), client=client)
+        store.ensure_collection()
+        points = [_point(sequence=index) for index in range(UPSERT_BATCH_SIZE + 1)]
+
+        assert store.upsert(points) == UPSERT_BATCH_SIZE + 1
+        assert [len(batch) for batch in client.upsert_batches] == [
+            UPSERT_BATCH_SIZE,
+            1,
+        ]
+
+    def test_batch_size_is_bounded_by_request_limit(self) -> None:
+        """64 × 33 КБ ≈ 2 МБ — запас до серверного лимита ~32 МБ (AC-8)."""
+        assert UPSERT_BATCH_SIZE == 64
+        assert UPSERT_BATCH_SIZE * 33 * 1024 < 32 * 1024 * 1024
 
 
 # --------------------------------------------------------------------------- #

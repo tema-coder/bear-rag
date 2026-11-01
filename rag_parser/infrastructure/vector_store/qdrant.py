@@ -68,7 +68,14 @@ from rag_parser.infrastructure.vector_store.schema import (
     collection_spec,
 )
 
-__all__ = ["QdrantVectorStore", "create_client"]
+__all__ = ["QdrantVectorStore", "UPSERT_BATCH_SIZE", "create_client"]
+
+#: Размер пачки ``upsert`` (точек за один RPC). Payload точки A.3 ≈33 КБ
+#: (16 ключей, включая ``text``/``text_for_embedding``), поэтому 64 × 33 КБ ≈
+#: 2 МБ — с большим запасом до серверного лимита запроса (~32 МБ по умолчанию,
+#: AC-8). Документ на ``MAX_CHUNKS_PER_DOCUMENT`` = 10 000 чанков уходит
+#: 157 пачками вместо одного ~330 МБ запроса, который Qdrant отверг бы.
+UPSERT_BATCH_SIZE: Final[int] = 64
 
 #: Схемы payload-индексов A.2 в терминах ``qdrant_client.models``.
 _PAYLOAD_SCHEMAS: Final[Dict[str, "models.PayloadSchemaType"]] = {
@@ -443,10 +450,26 @@ class QdrantVectorStore(VectorStore):
     def upsert(self, points: Sequence[VectorPoint]) -> int:
         """Вставляет/обновляет точки; возвращает число **уникальных** id.
 
-        Дубликаты id внутри батча схлопываются (последний побеждает), поэтому
-        счётчик равен числу уникальных id, а не длине последовательности.
+        Валидация и дедупликация — **до** записи: сначала весь вход проверяется
+        (payload A.3, размерность, конечность), затем id схлопываются
+        (последний побеждает), и только потом точки уходят в Qdrant пачками
+        по :data:`UPSERT_BATCH_SIZE` (AC-8: payload точки ≈33 КБ, 10 000
+        чанков в одном запросе — ~330 МБ против серверного лимита ~32 МБ).
         Payload глубоко копируется: мутация словаря вызывающим хранилище не
         меняет (REQ-22).
+
+        ``wait=True`` — на **каждой** пачке, а не только на последней: так
+        ошибка привязывается к конкретной пачке (а не «плавает» в фоновой
+        очереди), а следующая пачка гарантированно не обгоняет предыдущую.
+        Плата — один лишний round-trip на 64 точки, что несопоставимо с ценой
+        самой записи.
+
+        **Частичная запись возможна:** пачки до сбойной уже закоммичены, и
+        ``VectorStoreUnavailableError`` не откатывает их. Это безопасно:
+        ``point.id`` детерминирован (``uuid5`` от скоупа и чанка), поэтому
+        повторный ``upsert`` того же документа перезаписывает те же точки
+        (REQ-8), а ``IndexDocumentService`` перед записью делает ``delete``
+        по ``document_id``.
 
         Raises:
             ConfigurationError: нет обязательных ключей payload A.3
@@ -454,9 +477,9 @@ class QdrantVectorStore(VectorStore):
                 ``text``), размерность dense не совпала со схемой,
                 ``len(indices) != len(values)`` или компонент нефинитен
                 (**строже памяти**: Qdrant не хранит ``nan``/``inf``).
-                При любой ошибке ни одна точка не записывается.
+                При любой ошибке валидации ни одна точка не записывается.
             VectorStoreUnavailableError: коллекция не создана или транспорт
-                недоступен.
+                недоступен (пачки до сбойной могли сохраниться).
         """
         spec = self._fix_dimension()
         prepared: Dict[str, "models.PointStruct"] = {}
@@ -465,8 +488,8 @@ class QdrantVectorStore(VectorStore):
             check_payload(payload)
             dense = _coerce_dense(point.dense, spec.dimension, role="dense")
             indices, values = _coerce_sparse(point.sparse, role="point")
-            # Ключ — UUID-форма id: дедупликация внутри батча, последний
-            # побеждает (dict сохраняет последнее значение).
+            # Ключ — UUID-форма id: дедупликация по всему батчу (в т.ч. между
+            # пачками), последнее вхождение побеждает.
             prepared[str(point.id)] = models.PointStruct(
                 id=str(point.id),
                 vector={
@@ -480,12 +503,13 @@ class QdrantVectorStore(VectorStore):
         if not prepared:
             return 0
         collection = self._require_collection()
-        try:
-            self._client.upsert(
-                collection, points=list(prepared.values()), wait=True
-            )
-        except _TRANSPORT_ERRORS:
-            raise _unavailable("upsert") from None
+        batch = list(prepared.values())
+        for start in range(0, len(batch), UPSERT_BATCH_SIZE):
+            chunk = batch[start : start + UPSERT_BATCH_SIZE]
+            try:
+                self._client.upsert(collection, points=chunk, wait=True)
+            except _TRANSPORT_ERRORS:
+                raise _unavailable("upsert") from None
         return len(prepared)
 
     def delete(self, filters: RetrievalFilters) -> int:
