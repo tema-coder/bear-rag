@@ -9,17 +9,23 @@
 1. валидация запроса (``InvalidQueryError``) — **до** любых провайдеров;
 2. проверка полного скоупа фильтров (``ConfigurationError``);
 3. clamp ``top_k``/``prefetch``/``rerank_candidates`` (R-4) с фактическими
-   значениями в результате;
+   значениями в результате; нефинитные лимиты (``inf``/``nan``) не роняют
+   запрос, а приводятся к безопасному значению;
 4. query-векторы: ``embed_query`` (dense) и ``encode_query`` (sparse) —
    **не** документные ``embed``/``encode`` (асимметричный поиск);
 5. ``search_hybrid`` с ``top_k=prefetch`` и клиентским RRF;
 6. отсечение первых ``rerank_candidates`` кандидатов;
 7. реранк — только при ``use_rerank and hits and reranker is not None``
    (REQ-25: при ``use_rerank=False`` модель не грузится и не вызывается);
+   нефинитный скор реранкера (``nan``/``inf``) приводится к ``0.0``;
 8. сортировка по ``score`` по убыванию, тай-брейк ``chunk_id`` по возрастанию;
 9. результат с фактическими лимитами и пятью таймингами.
 
-``score`` хита — ``rerank_score`` после реранка и ``rrf_score`` без него.
+Публичный вход use case-а — :meth:`SearchService.search` (REQ-12);
+:meth:`SearchService.execute` оставлен алиасом для совместимости.
+
+``score`` хита — ``rerank_score`` после реранка и ``rrf_score`` без него;
+``score`` всегда конечен (нефинитные значения схлопываются в ``0.0``).
 Payload и фильтры не мутируются (REQ-22), хиты — frozen tuple.
 
 Модуль зависит только от stdlib и ``core``: импорт не тянет ``torch``,
@@ -29,6 +35,7 @@ Payload и фильтры не мутируются (REQ-22), хиты — froze
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import replace
 from typing import Any, Final, List, Mapping
@@ -136,17 +143,58 @@ def _clamp(
 ) -> int:
     """Приводит лимит к ``int`` и зажимает в ``[minimum, maximum]`` (R-4).
 
-    ``None`` означает «значение из ``Settings``». Некорректный тип — это не
-    повод молча взять дефолт: ``ConfigurationError``, иначе вызывающий не
-    узнает, что его лимит проигнорирован.
+    ``None`` означает «значение из ``Settings``». Нечисловой тип — это не повод
+    молча взять дефолт: ``ConfigurationError``, иначе вызывающий не узнает, что
+    его лимит проигнорирован.
+
+    Нефинитные значения не роняют запрос (иначе ``int()`` даёт
+    ``OverflowError``/``ValueError`` и 500 на транспорте):
+
+    * ``inf`` — «сколько угодно» → ``maximum``;
+    * ``-inf`` — «ничего» → ``minimum``;
+    * ``nan`` — сигнала нет → значение из ``Settings`` (``default``).
+
+    Возвращаемое значение всегда лежит в ``[minimum, maximum]``.
     """
     if value is None:
         value = default
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            value = default
+        else:
+            return maximum if value > 0.0 else minimum
     try:
         number = int(value)
+    except OverflowError:
+        # Нефинитные non-float (например ``Decimal("Infinity")``): int() не может
+        # их представить, поэтому работает то же правило, что для ``±inf``.
+        return maximum if value > 0 else minimum
     except (TypeError, ValueError) as exc:
         raise ConfigurationError(f"{name} must be an integer; got {value!r}") from exc
     return max(minimum, min(maximum, number))
+
+
+def _finite_score(score: Any, *, role: str) -> float:
+    """Приводит скор к конечному ``float``; ``nan``/``inf`` → ``0.0``.
+
+    Нефинитный скор (битая модель, числовой сбой) сделал бы сортировку
+    недетерминированной и утёк бы в ответ API, поэтому схлопывается в ``0.0``:
+    такие хиты уходят в конец выдачи и разрешаются тай-брейком ``chunk_id``.
+
+    Raises:
+        ConfigurationError: скор не приводится к ``float`` (нарушен контракт
+            порта, а не числовой сбой).
+    """
+    try:
+        number = float(score)
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(
+            f"reranker returned a non-numeric {role}: {score!r}"
+        ) from exc
+    if not math.isfinite(number):
+        logger.warning("non-finite %s collapsed to 0.0: %r", role, score)
+        return 0.0
+    return number
 
 
 def _passage(payload: Mapping[str, Any]) -> str:
@@ -173,6 +221,9 @@ class SearchService:
     Зависимости — только порты и ``Settings``: смена провайдера/бэкенда не
     требует правок use case. ``reranker`` может быть ``None`` — тогда поиск
     работает без реранка, даже если ``use_rerank=True``.
+
+    Публичный вход по ТЗ (REQ-12) — :meth:`search`; :meth:`execute` — тонкий
+    алиас для совместимости (новый код использует ``search``).
     """
 
     def __init__(
@@ -192,7 +243,7 @@ class SearchService:
     # ------------------------------------------------------------------ #
     # Публичный API
     # ------------------------------------------------------------------ #
-    def execute(
+    def search(
         self,
         query: str,
         filters: RetrievalFilters,
@@ -210,7 +261,8 @@ class SearchService:
             filters: скоуп поиска; ``session_id``/``tenant_id``/``space_id``
                 обязательны.
             top_k: лимит выдачи; ``None`` — ``Settings.SEARCH_TOP_K``,
-                clamp в ``[1, SEARCH_TOP_K_MAX]``.
+                clamp в ``[1, SEARCH_TOP_K_MAX]``. ``inf``/``nan`` не роняют
+                запрос (см. :func:`_clamp`).
             prefetch: кандидатов из каждой ветки; ``None`` —
                 ``Settings.SEARCH_PREFETCH_LIMIT``, clamp в
                 ``[1, SEARCH_PREFETCH_MAX]``.
@@ -222,11 +274,14 @@ class SearchService:
 
         Returns:
             :class:`SearchResult` с хитами и фактическими лимитами.
+            ``score`` каждого хита конечен; нефинитный скор реранкера
+            приведён к ``0.0``.
 
         Raises:
             InvalidQueryError: запрос пуст/не строка/длиннее лимита.
             ConfigurationError: неполный скоуп фильтров, нечисловой лимит,
-                реранкер вернул не по одному скору на пассаж.
+                реранкер вернул не по одному скору на пассаж или нечисловой
+                скор.
         """
         started = time.perf_counter()
         _check_query(query)
@@ -287,13 +342,16 @@ class SearchService:
                     f"reranker returned {len(scores)} scores for "
                     f"{len(passages)} passages"
                 )
+            validated = [
+                _finite_score(score, role="rerank_score") for score in scores
+            ]
             hits: List[SearchHit] = [
-                replace(hit, score=float(score), rerank_score=float(score))
-                for hit, score in zip(candidates, scores)
+                replace(hit, score=rerank_score, rerank_score=rerank_score)
+                for hit, rerank_score in zip(candidates, validated)
             ]
         else:
             hits = [
-                replace(hit, score=hit.rrf_score)
+                replace(hit, score=_finite_score(hit.rrf_score, role="rrf_score"))
                 if hit.rrf_score is not None and hit.rerank_score is None
                 else hit
                 for hit in found
@@ -329,3 +387,29 @@ class SearchService:
             rerank_candidates=actual_candidates,
             use_rerank=use_rerank,
         )
+
+    def execute(
+        self,
+        query: str,
+        filters: RetrievalFilters,
+        *,
+        top_k: int | None = None,
+        prefetch: int | None = None,
+        rerank_candidates: int | None = None,
+        use_rerank: bool = True,
+    ) -> SearchResult:
+        """Алиас :meth:`search` (совместимость с I3-T4-стилем).
+
+        Поведение и контракт полностью совпадают: метод только переадресует
+        вызов. Новый код использует :meth:`search` — имя зафиксировано в ТЗ
+        (REQ-12).
+        """
+        return self.search(
+            query,
+            filters,
+            top_k=top_k,
+            prefetch=prefetch,
+            rerank_candidates=rerank_candidates,
+            use_rerank=use_rerank,
+        )
+

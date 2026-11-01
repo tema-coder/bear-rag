@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import math
 import subprocess
 import sys
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Mapping, Optional, Sequence
@@ -887,6 +889,240 @@ class TestDeterminismAndScoreSource:
             assert [hit.chunk_id for hit in result.hits] == rrf_order
             assert all(hit.score == hit.rrf_score for hit in result.hits)
             assert all(hit.score != -1.0 for hit in result.hits)
+
+
+class NonFiniteRrfStore(RecordingStore):
+    """Хранилище с нефинитными ``rrf_score``: ``score`` хита обязан быть конечен."""
+
+    def search_hybrid(
+        self,
+        dense: Sequence[float],
+        sparse: SparseVector,
+        filters: RetrievalFilters,
+        top_k: int,
+        prefetch: int = 50,
+        rrf_k: int = 60,
+    ) -> List[SearchHit]:
+        hits = super().search_hybrid(
+            dense, sparse, filters, top_k, prefetch=prefetch, rrf_k=rrf_k
+        )
+        return [
+            dataclasses.replace(hit, score=float("-inf"), rrf_score=float("inf"))
+            for hit in hits
+        ]
+
+
+class FixedScoresReranker(RecordingReranker):
+    """Реранкер, возвращающий заданный список скоров (включая ``nan``/``inf``)."""
+
+    def __init__(self, scores: Sequence[float]) -> None:
+        super().__init__()
+        self._fixed = [float(score) for score in scores]
+
+    def rerank(self, query: str, passages: Sequence[str]) -> List[float]:
+        self.calls.append((query, list(passages)))
+        return self._fixed[: len(passages)]
+
+
+# --------------------------------------------------------------------------- #
+# 12. Нефинитные лимиты (coder-I3-T5b)
+# --------------------------------------------------------------------------- #
+
+
+class TestNonFiniteLimits:
+    """R-4: ``inf``/``nan``/``0``/отрицательные лимиты не роняют запрос."""
+
+    @pytest.mark.parametrize(
+        ("field", "value", "maximum"),
+        [
+            ("top_k", float("inf"), SEARCH_TOP_K_MAX),
+            ("top_k", float("-inf"), 1),
+            ("top_k", Decimal("Infinity"), SEARCH_TOP_K_MAX),
+            ("top_k", Decimal("-Infinity"), 1),
+            ("prefetch", float("inf"), SEARCH_PREFETCH_MAX),
+            ("prefetch", float("-inf"), 1),
+            ("rerank_candidates", float("inf"), min(RERANK_CANDIDATES_MAX, SEARCH_TOP_K_MAX * 2)),
+            ("rerank_candidates", float("-inf"), 1),
+        ],
+    )
+    def test_infinite_limits_are_safely_clamped(
+        self, field: str, value: Any, maximum: int
+    ) -> None:
+        harness = Harness(points=_fifty_points())
+
+        result = harness.search(**{field: value})
+
+        actual = getattr(result, field)
+        assert isinstance(actual, int)
+        assert 1 <= actual <= maximum
+        assert actual == maximum, f"{field}={value!r} должно дать потолок"
+        assert len(result.hits) <= result.top_k
+        for hit in result.hits:
+            assert math.isfinite(hit.score)
+
+    @pytest.mark.parametrize("field", ["top_k", "prefetch", "rerank_candidates"])
+    def test_nan_limit_falls_back_to_settings(self, field: str) -> None:
+        settings = _settings(
+            SEARCH_TOP_K=3,
+            SEARCH_PREFETCH_LIMIT=7,
+            RERANK_CANDIDATES=4,
+        )
+        harness = Harness(points=_fifty_points(), settings=settings)
+
+        result = harness.search(**{field: float("nan")})
+
+        expected = {
+            "top_k": 3,
+            "prefetch": 7,
+            "rerank_candidates": 4,
+        }[field]
+        assert getattr(result, field) == expected
+        assert len(result.hits) <= result.top_k
+
+    @pytest.mark.parametrize(
+        ("field", "maximum"),
+        [
+            ("top_k", SEARCH_TOP_K_MAX),
+            ("prefetch", SEARCH_PREFETCH_MAX),
+            ("rerank_candidates", min(RERANK_CANDIDATES_MAX, SEARCH_TOP_K_MAX * 2)),
+        ],
+    )
+    @pytest.mark.parametrize("value", [0, -5])
+    def test_zero_and_negative_limits_are_raised_to_one(
+        self, field: str, maximum: int, value: int
+    ) -> None:
+        harness = Harness(points=_fifty_points())
+
+        result = harness.search(**{field: value})
+
+        assert getattr(result, field) == 1
+        assert 1 <= getattr(result, field) <= maximum
+        assert len(result.hits) <= result.top_k
+
+
+# --------------------------------------------------------------------------- #
+# 13. Нефинитные скоры (coder-I3-T5b)
+# --------------------------------------------------------------------------- #
+
+
+class TestNonFiniteScores:
+    """REQ-12: ``nan``/``inf`` от реранкера → ``0.0``, порядок детерминирован."""
+
+    def test_non_finite_rerank_scores_become_zero(self) -> None:
+        harness = Harness(
+            points=_three_points(),
+            reranker=FixedScoresReranker(
+                [float("nan"), 1.0, float("inf")]
+            ),
+        )
+
+        result = harness.search()
+
+        # RRF-порядок кандидатов — a, c, b; скоры реранкера: nan→0.0 (a),
+        # 1.0 (c), inf→0.0 (b). Порядок: c, затем a и b по chunk_id.
+        assert [hit.chunk_id for hit in result.hits] == ["c", "a", "b"]
+        assert [hit.score for hit in result.hits] == [1.0, 0.0, 0.0]
+        assert [hit.rerank_score for hit in result.hits] == [1.0, 0.0, 0.0]
+        assert all(math.isfinite(hit.score) for hit in result.hits)
+        assert all(hit.rrf_score is not None for hit in result.hits)
+
+    def test_non_finite_scores_are_deterministic(self) -> None:
+        harness = Harness(
+            points=_three_points(),
+            reranker=FixedScoresReranker([float("nan"), float("-inf"), float("inf")]),
+        )
+
+        first = harness.search()
+        second = harness.search()
+
+        assert [hit.chunk_id for hit in first.hits] == ["a", "b", "c"]
+        assert [hit.score for hit in first.hits] == [0.0, 0.0, 0.0]
+        assert [hit.chunk_id for hit in second.hits] == [
+            hit.chunk_id for hit in first.hits
+        ]
+
+    def test_non_numeric_rerank_score_is_rejected(self) -> None:
+        class BrokenReranker(RecordingReranker):
+            def rerank(self, query: str, passages: Sequence[str]) -> List[float]:
+                return ["не число"] * len(passages)  # type: ignore[list-item]
+
+        harness = Harness(points=_three_points(), reranker=BrokenReranker())
+
+        with pytest.raises(ConfigurationError):
+            harness.search()
+
+    def test_non_finite_rrf_scores_are_clamped(self) -> None:
+        settings = _settings()
+        store = NonFiniteRrfStore(settings)
+        store.upsert(_three_points())
+        service = SearchService(
+            FakeEmbeddingProvider(),
+            FakeSparseEncoder(),
+            None,
+            store,
+            settings,
+        )
+
+        result = service.search(
+            QUERY,
+            RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID),
+            use_rerank=False,
+        )
+
+        assert [hit.chunk_id for hit in result.hits] == ["a", "b", "c"]
+        assert all(hit.score == 0.0 for hit in result.hits)
+        assert all(math.isfinite(hit.score) for hit in result.hits)
+
+
+# --------------------------------------------------------------------------- #
+# 14. Имя метода по ТЗ (coder-I3-T5b)
+# --------------------------------------------------------------------------- #
+
+
+class TestPublicMethodName:
+    """REQ-12: публичный вход — ``search``; ``execute`` — алиас."""
+
+    def test_search_and_execute_are_equivalent(self) -> None:
+        harness = Harness(
+            points=_three_points(),
+            reranker=RecordingReranker(RERANK_SCORES),
+        )
+        filters = RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
+
+        via_search = harness.service.search(QUERY, filters, top_k=2)
+        via_execute = harness.service.execute(QUERY, filters, top_k=2)
+
+        assert [(hit.chunk_id, hit.score) for hit in via_search.hits] == [
+            (hit.chunk_id, hit.score) for hit in via_execute.hits
+        ]
+        assert via_search.hits == via_execute.hits
+        for field in ("query", "top_k", "prefetch", "rerank_candidates", "use_rerank"):
+            assert getattr(via_search, field) == getattr(via_execute, field)
+
+    def test_execute_alias_forwards_all_arguments(self) -> None:
+        harness = Harness(points=_fifty_points())
+
+        result = harness.service.execute(
+            QUERY,
+            RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID),
+            top_k=4,
+            prefetch=11,
+            rerank_candidates=6,
+            use_rerank=False,
+        )
+
+        assert (result.top_k, result.prefetch, result.rerank_candidates) == (4, 11, 6)
+        assert result.use_rerank is False
+        assert harness.store.hybrid_calls[0]["prefetch"] == 11
+        assert harness.reranker.calls == []
+        assert len(result.hits) <= 4
+
+    def test_search_is_documented_public_entry(self) -> None:
+        assert callable(SearchService.search)
+        assert SearchService.__doc__ is not None
+        assert "search" in SearchService.__doc__
+        assert SearchService.execute.__doc__ is not None
+        assert "алиас" in SearchService.execute.__doc__.lower()
 
 
 # --------------------------------------------------------------------------- #
