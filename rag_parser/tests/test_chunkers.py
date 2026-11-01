@@ -238,13 +238,16 @@ class TestSemanticChunkerRAG:
                 "More formulas and equations here. ",
                 {},
             )
-        except Exception as exc:  # noqa: BLE001 - model download may fail
+        except Exception as exc:  # noqa: BLE001 - weights may be unavailable
             pytest.skip(f"embedding model unavailable: {exc}")
         assert_chunk_invariants(chunks)
         # Semantic chunks are sentence groups, not character fragments.
         assert all(len(chunk.text) > 10 for chunk in chunks)
         assert chunks[0].metadata["chunker"] == "semantic"
         assert chunks[0].metadata["threshold"] == 0.5
+        # Источник эмбеддингов — общий провайдер, не legacy sentence-transformers.
+        assert chunks[0].metadata["encoder"]
+        assert chunks[0].metadata["model"]
 
     def test_invalid_threshold(self):
         with pytest.raises(ValueError):

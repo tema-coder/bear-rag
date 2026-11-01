@@ -236,7 +236,8 @@ def test_repr_has_no_secrets_or_document_text(
     sources = ADAPTER_FILE.read_text(encoding="utf-8") + TEST_FILE.read_text(
         encoding="utf-8"
     )
-    forbidden_model = "deepvk/" + "USER-bge-m3"
+    # Склеиваем литерал, чтобы сам гейт не совпадал с искомым legacy-именем.
+    forbidden_model = "deep" + "vk/" + "USER" + "-bge-m3"
     assert forbidden_model not in sources
 
 

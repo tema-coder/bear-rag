@@ -100,10 +100,7 @@ class Settings(BaseSettings):
     MAX_FILE_SIZE_MB: int = 50
     DEFAULT_CHUNK_SIZE: int = 200
     DEFAULT_OVERLAP: int = 50
-    # --- Документная модель semantic-чанкера ---
-    # Устарело, удаляется в I5: semantic-чанкинг перейдёт на EMBEDDING_*.
-    # Пока используется rag_parser/chunkers/semantic.py.
-    SEMANTIC_MODEL_NAME: str = "deepvk/USER-bge-m3"
+    # --- Semantic-чанкер: порог близости; эмбеддинги — из EMBEDDING_* ---
     SEMANTIC_THRESHOLD: float = 0.5
     TEMP_DIR: str = "./temp"
     DEDOC_OUTPUT_DIR: str = DEFAULT_DEDOC_OUTPUT_DIR

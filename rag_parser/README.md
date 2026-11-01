@@ -137,7 +137,6 @@ UI работает без запущенного API: парсер и чанк�
 | `MAX_FILE_SIZE_MB`      | 50                              | Максимальный размер загружаемого файла, МБ                                                 |
 | `DEFAULT_CHUNK_SIZE`    | 200                             | Размер чанка по умолчанию, токенов                                                         |
 | `DEFAULT_OVERLAP`       | 50                              | Перекрытие чанков по умолчанию, токенов                                                    |
-| `SEMANTIC_MODEL_NAME`   | deepvk/USER-bge-m3              | Модель эмбеддингов для semantic-чанкинга                                                   |
 | `SEMANTIC_THRESHOLD`    | 0.5                             | Порог semantic-чанкинга                                                                    |
 | `PDF_VIA_DOCX`          | false                           | Конвертировать PDF в DOCX (pdf2docx) перед разбором. **Ограничение**, см. п. 6 Workarounds |
 | `PDF_TEXT_MIN_CHARS_PER_PAGE` | 50 | Минимум осмысленных символов на странице для отметки «текстовая» |

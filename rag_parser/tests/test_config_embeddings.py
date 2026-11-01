@@ -65,7 +65,6 @@ A6_ENV_KEYS = (
     "DEFAULT_SPACE_ID",
     "DEFAULT_SESSION_ID",
     "HF_TOKEN",
-    "SEMANTIC_MODEL_NAME",
 )
 
 
@@ -145,11 +144,6 @@ def test_query_instruction_matches_a5(make_settings):
     assert settings.EMBEDDING_QUERY_INSTRUCTION == (
         "Given a web search query, retrieve relevant passages that answer the query"
     )
-
-
-def test_semantic_model_name_kept_for_backcompat(make_settings):
-    """SEMANTIC_MODEL_NAME ещё жив (удаляется в I5)."""
-    assert make_settings().SEMANTIC_MODEL_NAME == "deepvk/USER-bge-m3"
 
 
 def test_positive_values_are_int_or_float(make_settings):
