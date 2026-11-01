@@ -20,6 +20,8 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
+from typing import Iterator
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -39,7 +41,12 @@ from rag_parser.core.errors import (
     VectorStoreUnavailableError,
 )
 
-__all__ = ["ApiError", "api_error", "register_exception_handlers"]
+__all__ = [
+    "ApiError",
+    "api_error",
+    "register_exception_handlers",
+    "vector_store_errors",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +76,43 @@ class ApiError(Exception):
 def api_error(status_code: int, code: str, message: str) -> ApiError:
     """Создаёт :class:`ApiError` (сахар для ``raise api_error(...)``)."""
     return ApiError(status_code=status_code, code=code, message=message)
+
+
+#: Доменные ошибки векторного контура: они уже имеют собственный маппинг
+#: (400/503/500) и не должны перекрываться контекстом отказа хранилища.
+_DOMAIN_ERRORS: tuple[type[BaseException], ...] = (
+    ApiError,
+    NoChunksError,
+    InvalidQueryError,
+    ModelUnavailableError,
+    ConfigurationError,
+    VectorStoreUnavailableError,
+)
+
+
+@contextmanager
+def vector_store_errors() -> Iterator[None]:
+    """Граница векторного контура: непредвиденный отказ → 503 ``qdrant_unavailable``.
+
+    Используется роутами вокруг обращений к use case-ам и хранилищу
+    (``indexer.execute`` / ``searcher.execute`` / ``store.delete``/``stats``).
+    Любое исключение, кроме доменных ошибок (``NoChunksError``,
+    ``InvalidQueryError``, ``ModelUnavailableError``, ``ConfigurationError``,
+    ``VectorStoreUnavailableError``), означает отказ внешнего компонента и
+    переводится в :class:`VectorStoreUnavailableError`.
+
+    Текст исходного исключения **не копируется** (I-02): он может содержать
+    URL Qdrant или ключ. Исходное исключение сохраняется только в цепочке
+    ``__cause__`` — обработчик логирует класс исключения, не сообщение.
+    """
+    try:
+        yield
+    except _DOMAIN_ERRORS:
+        raise
+    except Exception as exc:  # noqa: BLE001 - граница внешнего компонента
+        raise VectorStoreUnavailableError(
+            "vector store operation failed"
+        ) from exc
 
 
 def _body(detail: str, code: str) -> dict:

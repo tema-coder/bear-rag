@@ -30,7 +30,11 @@ from rag_parser.api.dependencies import document_store
 from rag_parser.application.index_document import IndexDocumentService
 from rag_parser.application.search import SearchService
 from rag_parser.core.config import settings
-from rag_parser.core.errors import ModelUnavailableError, VectorStoreUnavailableError
+from rag_parser.core.errors import (
+    ConfigurationError,
+    ModelUnavailableError,
+    VectorStoreUnavailableError,
+)
 from rag_parser.core.ports import RetrievalFilters
 from rag_parser.infrastructure.embeddings.qwen3.stub import StubEmbeddingProvider
 from rag_parser.infrastructure.rerank.qwen3.stub import StubReranker
@@ -74,6 +78,13 @@ class _UnavailableStatsStore(InMemoryVectorStore):
 
     def stats(self, filters):
         raise RuntimeError("http://qdrant-secret:6333 key=do-not-leak-in-body")
+
+
+class _MisconfiguredStore(InMemoryVectorStore):
+    """Хранилище с ``ConfigurationError``: доменная ошибка не мапится в 503."""
+
+    def delete(self, filters):
+        raise ConfigurationError("http://qdrant-secret:6333 key=do-not-leak-in-body")
 
 
 def _build_services(
@@ -346,6 +357,20 @@ async def test_index_model_unavailable_maps_to_model_unavailable():
     assert custom.store.stats(_scope()).points == 0
 
 
+async def test_configuration_error_is_not_masked_by_store_unavailable():
+    """Доменная ``ConfigurationError`` сохраняет свой маппинг (500), без утечек."""
+    _install(_build_services(store=_MisconfiguredStore(settings)))
+    async with _client() as client:
+        response = await client.delete(
+            "/api/index", params={"session_id": "session-1"}
+        )
+
+    body = _assert_error(response, 500, "configuration_error")
+    assert body["detail"] == "Service configuration error"
+    assert "qdrant-secret" not in response.text
+    assert "do-not-leak-in-body" not in response.text
+
+
 # --------------------------------------------------------------------------- #
 # 6. /api/models
 # --------------------------------------------------------------------------- #
@@ -384,10 +409,10 @@ async def test_models_store_failure_is_status_not_5xx():
     assert "do-not-leak-in-body" not in response.text
 
 
-async def test_models_invalid_scope_maps_to_configuration_error(api):
+async def test_models_blank_session_id_is_invalid_params(api):
     async with _client() as client:
         response = await client.get("/api/models", params={"session_id": " "})
-    _assert_error(response, 500, "configuration_error")
+    _assert_error(response, 400, "invalid_params")
 
 
 # --------------------------------------------------------------------------- #
@@ -407,8 +432,7 @@ async def test_delete_scoped_to_requested_session(api):
         foreign = await client.delete(
             f"/api/index/{document_id}", params={"session_id": "session-2"}
         )
-        assert foreign.status_code == 200
-        assert foreign.json() == {"deleted": 0}
+        _assert_error(foreign, 404, "not_found")
         assert api.store.stats(_scope("session-1")).points == 2
 
         foreign_all = await client.delete(
@@ -437,6 +461,74 @@ async def test_delete_whole_session(api):
         )
     assert response.status_code == 200
     assert response.json() == {"deleted": 2}
+    assert api.store.stats(_scope("session-1")).points == 0
+
+
+async def test_delete_unknown_document_returns_not_found(api):
+    """D-06: неизвестный в скоупе документ — 404, а не 200 ``deleted=0``."""
+    missing = str(uuid4())
+    async with _client() as client:
+        response = await client.delete(
+            f"/api/index/{missing}", params={"session_id": "session-1"}
+        )
+    _assert_error(response, 404, "not_found")
+
+
+async def test_delete_document_twice_returns_not_found(api):
+    """D-06: повторное удаление того же документа — 404 (точек уже нет)."""
+    document_id = str(uuid4())
+    _add_document(document_id, [_chunk(0)])
+    async with _client() as client:
+        await client.post(
+            f"/api/index/{document_id}", json={"session_id": "session-1"}
+        )
+        first = await client.delete(
+            f"/api/index/{document_id}", params={"session_id": "session-1"}
+        )
+        second = await client.delete(
+            f"/api/index/{document_id}", params={"session_id": "session-1"}
+        )
+    assert first.status_code == 200
+    assert first.json() == {"deleted": 1}
+    _assert_error(second, 404, "not_found")
+
+
+async def test_delete_session_is_still_idempotent(api):
+    """``DELETE /api/index`` остаётся идемпотентным: 200 ``deleted=0``."""
+    async with _client() as client:
+        first = await client.delete("/api/index", params={"session_id": "empty"})
+        second = await client.delete("/api/index", params={"session_id": "empty"})
+    assert first.status_code == 200
+    assert first.json() == {"deleted": 0}
+    assert second.json() == {"deleted": 0}
+
+
+@pytest.mark.parametrize(
+    "stored_form,path_form",
+    [("hex", "dashed"), ("dashed", "hex")],
+)
+async def test_index_and_delete_document_by_uuid_forms(
+    api, stored_form, path_form
+):
+    """D-07: документ находится по 32-hex и по dashed-UUID в любой комбинации."""
+    document_uuid = uuid4()
+    stored_id = document_uuid.hex if stored_form == "hex" else str(document_uuid)
+    path_id = str(document_uuid) if path_form == "dashed" else document_uuid.hex
+    _add_document(stored_id, [_chunk(0), _chunk(1)])
+
+    async with _client() as client:
+        indexed = await client.post(
+            f"/api/index/{path_id}", json={"session_id": "session-1"}
+        )
+        deleted = await client.delete(
+            f"/api/index/{path_id}", params={"session_id": "session-1"}
+        )
+
+    assert indexed.status_code == 200, indexed.text
+    assert indexed.json()["document_id"] == path_id
+    assert indexed.json()["indexed"] == 2
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json() == {"deleted": 2}
     assert api.store.stats(_scope("session-1")).points == 0
 
 

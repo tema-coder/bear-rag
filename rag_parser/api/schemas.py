@@ -1,7 +1,8 @@
 from enum import Enum
 from typing import Any, Dict, Final, List, Optional
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from rag_parser.application.dto import IndexResult, SearchResult, SearchTimings
 from rag_parser.core.config import settings as default_settings
@@ -103,6 +104,18 @@ def _optional_str(value: Any) -> Optional[str]:
     return value if isinstance(value, str) else None
 
 
+def _require_not_blank_session_id(value: str) -> str:
+    """``session_id`` непустой после ``strip()`` (D-03, REQ-17).
+
+    ``min_length=1`` пропускает ``"   "``; такой скоуп невалиден и раньше
+    доходил до ``RetrievalFilters.scoped`` → 500. Транспорт отвергает его
+    как клиентскую ошибку (400 ``invalid_params``).
+    """
+    if not value.strip():
+        raise ValueError("session_id must not be blank")
+    return value
+
+
 class IndexRequest(BaseModel):
     """Тело ``POST /api/index/{document_id}`` (A.8, REQ-13).
 
@@ -119,6 +132,11 @@ class IndexRequest(BaseModel):
         max_length=SESSION_ID_MAX_CHARS,
     )
     document_version: int = Field(default=1, ge=1)
+
+    @field_validator("session_id")
+    @classmethod
+    def _session_id_not_blank(cls, value: str) -> str:
+        return _require_not_blank_session_id(value)
 
 
 class IndexResponse(BaseModel):
@@ -166,10 +184,15 @@ class SearchRequest(BaseModel):
         min_length=1,
         max_length=SESSION_ID_MAX_CHARS,
     )
-    document_id: Optional[str] = None
+    document_id: Optional[UUID] = None
     top_k: int = Field(default=10, ge=1, le=100)
     prefetch: int = Field(default=50, ge=1, le=200)
     rerank: bool = True
+
+    @field_validator("session_id")
+    @classmethod
+    def _session_id_not_blank(cls, value: str) -> str:
+        return _require_not_blank_session_id(value)
 
 
 class SearchHitResponse(BaseModel):

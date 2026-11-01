@@ -29,7 +29,11 @@ from rag_parser.api.dependencies import (
     supported_extensions,
     validate_upload,
 )
-from rag_parser.api.errors import api_error
+from rag_parser.api.errors import (
+    _INVALID_PARAMS_DETAIL,
+    api_error,
+    vector_store_errors,
+)
 from rag_parser.api.observability import (
     STARTED_KEY,
     elapsed_ms,
@@ -436,6 +440,7 @@ _SESSION_QUERY = Query(
     default=settings.DEFAULT_SESSION_ID,
     min_length=1,
     max_length=SESSION_ID_MAX_CHARS,
+    pattern=r"\S",
     description="Сессия пользователя (скоуп выдачи/записи, R-5)",
 )
 
@@ -456,6 +461,22 @@ def _document_uuid(document_id: str) -> UUID:
             "invalid_document_id",
             "document_id must be a valid UUID",
         ) from exc
+
+
+def _find_document(document_id: str, document_uuid: UUID) -> Optional[dict]:
+    """Документ из ``document_store`` по hex и dashed-форме UUID (D-07).
+
+    ``POST /api/parse`` кладёт документ под ``uuid4().hex`` (32 hex), а путь
+    ``/api/index/{document_id}`` принимает канонический dashed-UUID. Поэтому
+    сначала ищется точное совпадение с путём, затем — hex-форма (и наоборот
+    для клиента, передавшего hex). Сторидж не мутируется.
+    """
+    document = document_store.get(document_id)
+    if document is None:
+        document = document_store.get(document_uuid.hex)
+    if document is None:
+        document = document_store.get(str(document_uuid))
+    return document
 
 
 def _scope(session_id: str, *, document_id: Optional[str] = None) -> RetrievalFilters:
@@ -513,7 +534,7 @@ def _parse_search_request(
                 f"query must be between 1 and {INDEX_QUERY_MAX_CHARS} characters"
             ) from exc
         raise api_error(
-            400, "invalid_params", "Invalid request parameters"
+            400, "invalid_params", _INVALID_PARAMS_DETAIL
         ) from exc
 
 
@@ -592,7 +613,7 @@ async def index_document(
     started = time.perf_counter()
     request = body if body is not None else IndexRequest()
     document_uuid = _document_uuid(document_id)
-    document = document_store.get(document_id)
+    document = _find_document(document_id, document_uuid)
     if document is None:
         raise api_error(
             404,
@@ -627,14 +648,16 @@ async def index_document(
     )
     # Строка документа в payload/сравнении — нормализованный UUID: путь может
     # прийти как 32-hex (BaseParser), а маппер и хранилище сравнивают UUID.
-    result = services.indexer.execute(
-        document_id=str(document_uuid),
-        chunks=architectural_chunks,
-        session_id=request.session_id,
-        filename=document.get("filename") or "",
-        mime_type=document.get("mime_type"),
-        document_version=request.document_version,
-    )
+    # Непредвиденный отказ хранилища/провайдера → 503 qdrant_unavailable (D-02).
+    with vector_store_errors():
+        result = services.indexer.execute(
+            document_id=str(document_uuid),
+            chunks=architectural_chunks,
+            session_id=request.session_id,
+            filename=document.get("filename") or "",
+            mime_type=document.get("mime_type"),
+            document_version=request.document_version,
+        )
     # A.8: в ответе document_id — строка ровно как в пути.
     response = IndexResponse.from_result(replace(result, document_id=document_id))
     log_event(
@@ -673,25 +696,31 @@ async def search_documents(
     События REQ-19: ``search_started`` до сервиса и ``search_finished`` с
     покомпонентными таймингами после успеха. Текст запроса в лог не идёт.
     """
+    # Тело валидирует document_id как UUID (D-05), хранилище сравнивает строки:
+    # в фильтр и событие идёт каноническая dashed-форма.
+    document_id = (
+        str(request.document_id) if request.document_id is not None else None
+    )
     log_event(
         "search_started",
         session_id=request.session_id,
-        document_id=request.document_id,
+        document_id=document_id,
         top_k=request.top_k,
         prefetch=request.prefetch,
         use_rerank=request.rerank,
     )
     filters = _scope(
         request.session_id,
-        document_id=request.document_id,
+        document_id=document_id,
     )
-    result = services.searcher.execute(
-        request.query,
-        filters,
-        top_k=request.top_k,
-        prefetch=request.prefetch,
-        use_rerank=request.rerank,
-    )
+    with vector_store_errors():
+        result = services.searcher.execute(
+            request.query,
+            filters,
+            top_k=request.top_k,
+            prefetch=request.prefetch,
+            use_rerank=request.rerank,
+        )
     timings = result.timings
     log_event(
         "search_finished",
@@ -761,11 +790,20 @@ async def delete_document(
 
     ``document_id`` берётся **только** из пути; ``session_id`` — из запроса,
     tenant/space — из ENV (R-5). Чужая сессия не затрагивает точки исходной.
+    Неизвестный в этом скоупе документ (0 точек) → 404 ``not_found`` (REQ-13):
+    идемпотентным остаётся только ``DELETE /api/index`` (вся сессия).
     """
     document_uuid = _document_uuid(document_id)
-    deleted = services.store.delete(
-        _scope(session_id, document_id=str(document_uuid))
-    )
+    filters = _scope(session_id, document_id=str(document_uuid))
+    with vector_store_errors():
+        points = services.store.stats(filters).points
+        if points == 0:
+            raise api_error(
+                404,
+                "not_found",
+                f"Document {document_id} not found",
+            )
+        deleted = services.store.delete(filters)
     return DeleteResponse(deleted=deleted)
 
 
@@ -774,6 +812,10 @@ async def delete_session(
     session_id: str = _SESSION_QUERY,
     services: PipelineServices = Depends(get_services),
 ) -> DeleteResponse:
-    """Удаляет все точки сессии (A.8); скоуп — только из запроса/ENV (R-5)."""
-    deleted = services.store.delete(_scope(session_id))
+    """Удаляет все точки сессии (A.8); скоуп — только из запроса/ENV (R-5).
+
+    Операция остаётся идемпотентной: пустая сессия отвечает ``200 {"deleted": 0}``.
+    """
+    with vector_store_errors():
+        deleted = services.store.delete(_scope(session_id))
     return DeleteResponse(deleted=deleted)

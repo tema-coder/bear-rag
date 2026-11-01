@@ -13,18 +13,19 @@
 9. ``/api/models`` не считает эмбеддинги и не вызывает реранкер (REQ-25).
 
 Все проверки offline: stub-провайдеры, ``InMemoryVectorStore``, ASGI-транспорт.
-Найденные дефекты зафиксированы ``xfail(strict=True)`` с номером ``D-XX``:
-зелёный набор остаётся зелёным, а после исправления тест станет ``XPASS``
-и напомнит убрать маркер.
+Сценарии, зафиксированные как дефекты приёмки ``D-01…D-05``, после фикса
+(I4-T6-fix) работают как обычные регрессионные тесты.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Dict, List, Optional
 from uuid import uuid4
 
 import httpx
+import orjson
 import pytest
 import structlog
 
@@ -40,6 +41,7 @@ from rag_parser.infrastructure.rerank.qwen3.stub import StubReranker
 from rag_parser.infrastructure.sparse.stub import StubSparseEncoder
 from rag_parser.infrastructure.vector_store import InMemoryVectorStore
 from rag_parser.main import app
+import rag_parser.main as main_module
 
 pytestmark = pytest.mark.asyncio
 
@@ -66,7 +68,10 @@ class _UnavailableStatsStore(InMemoryVectorStore):
 
 
 class _GenericFailStore(InMemoryVectorStore):
-    """Store с непредвиденными (не доменными) ошибками (D-01)."""
+    """Store с непредвиденными (не доменными) ошибками (D-02)."""
+
+    def stats(self, filters: RetrievalFilters):
+        raise RuntimeError(f"boom {LEAKY_URL}")
 
     def search_hybrid(self, *args, **kwargs):
         raise RuntimeError(f"{LEAKY_URL} api_key={LEAKY_SECRET}")
@@ -388,15 +393,26 @@ async def test_too_long_session_id_is_client_error(api):
     _assert_error(response, 400, "invalid_params")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="D-03: пустой (whitespace) session_id -> 500 configuration_error",
-)
 async def test_blank_session_id_is_client_error(api):
     async with _client() as client:
         response = await client.get("/api/models", params={"session_id": "   "})
 
-    assert response.status_code < 500, response.text
+    _assert_error(response, 400, "invalid_params")
+
+
+@pytest.mark.parametrize("path,payload", [
+    ("/api/search", {"query": "x", "session_id": "   "}),
+    ("/api/index/" + str(uuid4()), {"session_id": "   "}),
+])
+async def test_blank_session_id_in_body_is_client_error(api, path, payload):
+    """D-03: ``session_id`` из пробелов в теле — 400, а не 500 (REQ-17)."""
+    if path.startswith("/api/index/"):
+        _add_document(path.rsplit("/", 1)[-1], [_chunk(0)])
+
+    async with _client() as client:
+        response = await client.post(path, json=payload)
+
+    _assert_error(response, 400, "invalid_params")
 
 
 @pytest.mark.parametrize(
@@ -416,11 +432,11 @@ async def test_injection_in_document_id_path_is_client_error(api, document_id):
         _assert_error(response, 400, "invalid_document_id")
 
 
-async def test_search_with_non_uuid_document_id_returns_no_hits(api):
-    """Не-UUID ``document_id`` в теле — не 5xx, а пустая выдача.
+async def test_search_with_non_uuid_document_id_is_client_error(api):
+    """Не-UUID ``document_id`` в теле — 400 ``invalid_params`` (D-05).
 
-    D-04: путь валидируется как UUID (400), тело — нет; фильтр просто не
-    совпадает ни с одной точкой. Тест фиксирует отсутствие 5xx.
+    Контракт «path vs body» согласован: путь уже валидируется как UUID,
+    тело валидируется схемой до обращения к хранилищу.
     """
     document_id = str(uuid4())
     _add_document(document_id, [_chunk(0)])
@@ -432,8 +448,7 @@ async def test_search_with_non_uuid_document_id_returns_no_hits(api):
             json={"query": "машинное обучение", "document_id": "'; DROP TABLE--"},
         )
 
-    assert response.status_code == 200, response.text
-    assert response.json()["hits"] == []
+    _assert_error(response, 400, "invalid_params")
 
 
 # --------------------------------------------------------------------------- #
@@ -494,26 +509,87 @@ async def test_models_does_not_compute_or_load_heavy_paths():
 
 
 # --------------------------------------------------------------------------- #
-# D-01: непредвиденная ошибка не должна отдавать str(exc) наружу
+# D-02: непредвиденная ошибка store не отдаёт str(exc) и мапится в 503
 # --------------------------------------------------------------------------- #
-@pytest.mark.xfail(
-    strict=True,
-    reason="D-01: unhandled_exception_handler в main.py отдаёт str(exc) в 500",
-)
 async def test_unhandled_store_failure_does_not_leak_exception_text():
     _install(_build_services(store=_GenericFailStore(settings)))
+    document_id = str(uuid4())
+    _add_document(document_id, [_chunk(0)])
 
     with structlog.testing.capture_logs() as logs:
         async with _client() as client:
+            index = await client.post(
+                f"/api/index/{document_id}", json={"session_id": "session-1"}
+            )
             search = await client.post("/api/search", json={"query": "x"})
             delete = await client.delete(
+                f"/api/index/{document_id}", params={"session_id": "session-1"}
+            )
+            delete_session = await client.delete(
                 "/api/index", params={"session_id": "session-1"}
             )
 
-    for response in (search, delete):
-        assert response.status_code == 500, response.text
+    for response in (index, search, delete, delete_session):
+        assert response.status_code == 503, response.text
+        body = response.json()
+        assert body == {
+            "detail": "Vector store is unavailable",
+            "error": "qdrant_unavailable",
+        }
         assert LEAKY_URL not in response.text
         assert LEAKY_SECRET not in response.text
     rendered = repr(logs)
     assert LEAKY_URL not in rendered
     assert LEAKY_SECRET not in rendered
+
+
+async def test_api_error_outside_vector_path_has_no_operation_event():
+    """``_operation`` для не-векторного пути даёт ``None`` (ветка без события)."""
+    from rag_parser.api.errors import ApiError, _handle_api_error
+
+    response = await _handle_api_error(
+        SimpleNamespace(url=SimpleNamespace(path="/api/parse")),
+        ApiError(400, "invalid_file", "Invalid file"),
+    )
+
+    assert response.status_code == 400
+    assert orjson.loads(response.body) == {
+        "detail": "Invalid file",
+        "error": "invalid_file",
+    }
+
+
+async def test_unhandled_exception_handler_hides_exception_text():
+    """D-02: общий 500-обработчик отдаёт фиксированный текст и класс ошибки."""
+
+    class _Recorder:
+        def __init__(self) -> None:
+            self.events: list = []
+
+        def error(self, event: str, **fields) -> None:
+            self.events.append((event, fields))
+
+    recorder = _Recorder()
+    original = main_module.logger
+    main_module.logger = recorder
+    try:
+        response = await main_module.unhandled_exception_handler(
+            SimpleNamespace(url=SimpleNamespace(path="/api/search")),
+            RuntimeError(f"{LEAKY_URL} api_key={LEAKY_SECRET}"),
+        )
+    finally:
+        main_module.logger = original
+
+    assert response.status_code == 500
+    assert orjson.loads(response.body) == {
+        "detail": "Internal server error",
+        "error": "internal_error",
+    }
+    assert LEAKY_URL not in response.body.decode()
+    assert LEAKY_SECRET not in response.body.decode()
+    assert recorder.events == [
+        (
+            "unhandled_error",
+            {"path": "/api/search", "error_class": "RuntimeError"},
+        )
+    ]

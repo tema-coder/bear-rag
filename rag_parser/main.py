@@ -12,7 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from rag_parser.api.dependencies import supported_extensions
-from rag_parser.api.errors import register_exception_handlers
+from rag_parser.api.errors import _INVALID_PARAMS_DETAIL, register_exception_handlers
 from rag_parser.api.routes import router
 from rag_parser.core.config import settings
 
@@ -80,16 +80,26 @@ async def validation_exception_handler(
     logger.warning("validation_error", path=request.url.path, errors=exc.errors())
     return JSONResponse(
         status_code=400,
-        content={"detail": "Invalid request parameters", "error": "invalid_params"},
+        content={"detail": _INVALID_PARAMS_DETAIL, "error": "invalid_params"},
     )
 
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    logger.error("unhandled_error", path=request.url.path, error=str(exc))
+    """Последний рубеж: тело без ``str(exc)``, лог без текста исключения.
+
+    I-02/REQ-19: сообщение внешней библиотеки может содержать URL Qdrant,
+    ключ или фрагмент документа. В ответ уходит фиксированный текст, в лог —
+    только класс исключения.
+    """
+    logger.error(
+        "unhandled_error",
+        path=request.url.path,
+        error_class=type(exc).__name__,
+    )
     return JSONResponse(
         status_code=500,
-        content={"detail": f"Internal server error: {exc}", "error": "internal_error"},
+        content={"detail": "Internal server error", "error": "internal_error"},
     )
 
 
