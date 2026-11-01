@@ -1,0 +1,62 @@
+# ============================================================================
+# rag_parser/constraints.txt — жёсткие ВЕРХНИЕ границы («не двигать»).
+#
+# Назначение: не дать supply-chain-апгрейдам (I0-T1 и последующим) продавить
+# пакеты, от которых зависит работоспособность парсинга (dedoc/docling/torch).
+# Это НЕ требования: файл подключается флагом -c, а не как -r.
+#
+#   pip install -r rag_parser/requirements.txt -c rag_parser/constraints.txt
+#
+# Для аудита в протоколе security-гейта файл можно передать вторым -r
+# (строки — валидные спецификаторы с верхней границей, поэтому резолв не ломают):
+#
+#   pip-audit -r rag_parser/requirements.txt -r rag_parser/constraints.txt
+#
+# Канонический (и рекомендуемый) режим аудита фактически установленного
+# окружения — без резолва из пустого venv:
+#
+#   pip-audit --path /home/artemi/project/RAG/.venv/lib/python3.12/site-packages
+# ============================================================================
+
+# --- Численный стек ---
+# Верхняя граница <3 (а не <2): chonkie>=1.6 (в т.ч. 1.7.0, решение B4)
+# в метаданных жёстко требует numpy>=2.0.0, поэтому `numpy<2` делает резолв
+# requirements.txt невыполнимым (ResolutionImpossible). numpy 2.x допускают
+# scipy 1.17 (numpy<2.7), pandas 2.3, scikit-learn 1.9, transformers 5.18,
+# sentence-transformers 6.1; колесо torch 2.14.1+cpu numpy вообще не пинит.
+# В venv фактически numpy 1.26.4 + chonkie 1.7.0 (установлен без deps) —
+# это известный дрейф, см. specs/iterations.md (B4, хвост 5).
+numpy<3
+
+# --- ML-стек ---
+torch<3
+transformers<6
+# Возвращено с <6 на <7: решение B4/M-05 поднимает sentence-transformers до 6.x
+# (в venv фактически 6.1.0); <6 конфликтовал с requirements `>=6,<7`.
+sentence-transformers<7
+tiktoken<1
+chonkie<2
+
+# --- Валидация / настройки (FastAPI-стек уже на pydantic 2.13.x) ---
+pydantic<3
+pydantic-settings<3
+
+# --- Извлечение документов ---
+docling<3
+easyocr<2
+img2pdf<1
+pdf2image<2
+
+# --- Данные / таблицы ---
+pandas<3
+openpyxl<4
+
+# --- ASGI-сервер ---
+uvicorn<1
+
+# --- Web-фреймворк: fastapi 0.155+ ломает dedoc 2.8 (Form(enum=...)) ---
+fastapi<0.155
+starlette<2
+
+# --- Chunking/UI ---
+streamlit<2
