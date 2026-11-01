@@ -80,14 +80,20 @@ def test_rest_and_grpc_ports_are_published_on_loopback() -> None:
     assert not re.search(r'^\s*-\s*"6334:6334"', content, flags=re.MULTILINE)
 
 
-def test_env_file_loads_root_dotenv_if_present() -> None:
-    """L-01: корневой ``.env`` и локальный — оба опциональны."""
+def test_compose_declares_no_env_file() -> None:
+    """I3-T3c: env-файлы не объявляются — чужие секреты не попадают в контейнер.
+
+    Раньше `env_file: ../../.env` затягивал в Qdrant ВЕСЬ корневой `.env`
+    (HF_TOKEN и прочее) и это было видно в `docker compose config`.
+    Интерполяция `${…}` — задача скрипта (`--env-file`), а не compose-файла.
+    """
     content = COMPOSE_FILE.read_text(encoding="utf-8")
 
-    assert "path: ../../.env" in content
-    assert "path: ./.env" in content
-    # Ровно два объявления (комментарии не считаем): оба файла опциональны.
-    assert len(re.findall(r"^\s+required: false\s*$", content, re.M)) == 2
+    assert "env_file" not in content
+    assert "required: false" not in content
+    # Комментарий фиксирует фактический механизм подстановки (п.1 задачи).
+    assert "--env-file" in content
+    assert "--env-file" in SCRIPT.read_text(encoding="utf-8")
 
 
 def test_named_volume_is_declared_and_mounted() -> None:
@@ -151,10 +157,10 @@ def test_compose_config_host_bind_override_is_explicit() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# AC-2: env_file подхватывает корневой .env (в изолированном дереве)
+# I3-T3c: рендер изолированного дерева — секреты не утекают, ключ только в auth
 # --------------------------------------------------------------------------- #
 def _copy_compose_tree(tmp_path: Path) -> Path:
-    """Копия compose в ``<tmp>/deploy/qdrant/``: ``../../.env`` — это ``<tmp>/.env``."""
+    """Копия compose в ``<tmp>/deploy/qdrant/``: рендер не видит корень репо."""
     target = tmp_path / "deploy" / "qdrant" / "docker-compose.yml"
     target.parent.mkdir(parents=True)
     target.write_text(COMPOSE_FILE.read_text(encoding="utf-8"), encoding="utf-8")
@@ -190,29 +196,42 @@ def _render_tree_compose(
 
 
 @requires_docker
-def test_root_dotenv_reaches_container_environment(tmp_path: Path) -> None:
-    """Корневой ``.env`` читается именно compose (не только шеллом)."""
+def test_render_without_env_file_contains_only_qdrant_variables(
+    tmp_path: Path,
+) -> None:
+    """AC-2/AC-3: без ``--env-file`` — только ``${…:-}``-дефолты, без чужих ключей."""
     compose = _copy_compose_tree(tmp_path)
-    (tmp_path / ".env").write_text(f"QDRANT_API_KEY={TEST_KEY}\n", encoding="utf-8")
+    # Даже присутствующий в дереве `.env` не должен попасть в контейнер.
+    (tmp_path / ".env").write_text(
+        f"QDRANT_API_KEY={TEST_KEY}\nHF_TOKEN=hf-leaked-token\n", encoding="utf-8"
+    )
 
     result = _render_tree_compose(compose, tmp_path)
     assert result.returncode == 0, result.stderr
 
     environment = json.loads(result.stdout)["services"]["qdrant"]["environment"]
-    assert environment["QDRANT_API_KEY"] == TEST_KEY
-    # Без `--env-file` интерполяция корневой `.env` не видит — поэтому
-    # qdrant.sh передаёт флаг (см. следующий тест).
-    assert environment["QDRANT__SERVICE__API_KEY"] == ""
+    assert environment == {
+        "QDRANT__LOG_LEVEL": "INFO",
+        "QDRANT__SERVICE__API_KEY": "",
+    }
+    # Ни имён, ни значений посторонних переменных в рендере нет.
+    for foreign in ("HF_TOKEN", "hf-leaked-token", TEST_KEY):
+        assert foreign not in result.stdout
+    # Дефолт портов — loopback (M-01).
+    ports = json.loads(result.stdout)["services"]["qdrant"]["ports"]
+    assert {p.get("host_ip") for p in ports} == {"127.0.0.1"}
 
 
 @requires_docker
-def test_env_file_flag_interpolates_api_key_from_root_dotenv(
+def test_env_file_flag_interpolates_api_key_only_into_service_environment(
     tmp_path: Path,
 ) -> None:
-    """То же, что делает ``qdrant.sh``: ``--env-file <repo>/.env`` → ключ в auth."""
+    """AC-2: ``--env-file <temp>`` подставляет ключ в auth и больше никуда."""
     compose = _copy_compose_tree(tmp_path)
-    dotenv = tmp_path / ".env"
-    dotenv.write_text(f"QDRANT_API_KEY={TEST_KEY}\n", encoding="utf-8")
+    dotenv = tmp_path / "stand.env"  # не `.env`: флаг указываем явно
+    dotenv.write_text(
+        f"QDRANT_API_KEY={TEST_KEY}\nHF_TOKEN=hf-leaked-token\n", encoding="utf-8"
+    )
 
     result = _render_tree_compose(
         compose, tmp_path, global_args=("--env-file", str(dotenv))
@@ -221,11 +240,16 @@ def test_env_file_flag_interpolates_api_key_from_root_dotenv(
 
     environment = json.loads(result.stdout)["services"]["qdrant"]["environment"]
     assert environment["QDRANT__SERVICE__API_KEY"] == TEST_KEY
+    # Ключ ровно в одном месте — в `environment` сервиса.
+    assert result.stdout.count(TEST_KEY) == 1
+    # Остальные переменные env-файла в контейнер не передаются.
+    assert "HF_TOKEN" not in result.stdout
+    assert "hf-leaked-token" not in result.stdout
 
 
 @requires_docker
 def test_compose_is_valid_without_any_dotenv(tmp_path: Path) -> None:
-    """``required: false``: без ``.env`` файл остаётся валидным (CI/клон)."""
+    """``required: false`` больше нет: без ``.env`` файл просто валиден (CI/клон)."""
     compose = _copy_compose_tree(tmp_path)
 
     result = subprocess.run(
@@ -275,6 +299,28 @@ def test_script_supports_required_subcommands() -> None:
 
     for subcommand in ("up)", "down)", "status)", "logs)", "check)"):
         assert subcommand in content, subcommand
+
+
+def test_all_compose_invocations_go_through_env_file_args() -> None:
+    """п.2: единственная точка вызова compose — ``compose()`` с ``COMPOSE_ARGS``.
+
+    ``COMPOSE_ARGS`` содержит ``--env-file``, когда корневой ``.env`` существует;
+    прямых вызовов `docker compose` в обход него нет (кроме ``version``).
+    """
+    code = "\n".join(
+        line
+        for line in SCRIPT.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    )
+
+    assert 'COMPOSE_ARGS=(--project-name "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}")' in code
+    assert 'COMPOSE_ARGS+=(--env-file "${ENV_FILE}")' in code
+    assert 'docker compose "${COMPOSE_ARGS[@]}" "$@"' in code
+
+    calls = [line.strip() for line in code.splitlines() if "docker compose" in line]
+    assert calls, "вызов compose должен быть"
+    for call in calls:
+        assert "version" in call or '"${COMPOSE_ARGS[@]}"' in call, call
 
 
 def test_script_help_exits_zero_without_docker() -> None:

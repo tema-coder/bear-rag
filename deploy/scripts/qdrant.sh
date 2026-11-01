@@ -45,7 +45,9 @@ COMPOSE_FILE="${COMPOSE_FILE:-${REPO_ROOT}/deploy/qdrant/docker-compose.yml}"
 COMPOSE_PROJECT="${COMPOSE_PROJECT:-rag_qdrant}"
 PYTHON="${PYTHON:-python}"
 QDRANT_WAIT_S="${QDRANT_WAIT_S:-60}"
-# Корневой `.env` — единый источник конфигурации (I3-T3, L-01).
+# Корневой `.env` — единый источник конфигурации (I3-T3, L-01). Он нужен
+# ТОЛЬКО для интерполяции `${...}` в compose-файл: compose-файл больше не
+# объявляет env-файлы, поэтому переменные отсюда в контейнер не попадают.
 ENV_FILE="${ENV_FILE:-${REPO_ROOT}/.env}"
 
 usage() {
@@ -84,6 +86,11 @@ require_docker() {
 
 # `--env-file`: compose ищет `.env` в каталоге своего файла, поэтому без этого
 # флага `${QDRANT_API_KEY}` из корневого `.env` не интерполировался (L-01).
+# I3-T3c: флаг влияет ТОЛЬКО на подстановку в compose-файл — в окружение
+# контейнера переменные отсюда не передаются (в контейнер идёт лишь
+# `QDRANT__SERVICE__API_KEY` из блока `environment:`). Файла может не быть
+# (CI, чистый клон): тогда флаг опускается и работают `${…:-}`-дефолты
+# (loopback + пустой ключ).
 COMPOSE_ARGS=(--project-name "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}")
 if [[ -f "${ENV_FILE}" ]]; then
     COMPOSE_ARGS+=(--env-file "${ENV_FILE}")
