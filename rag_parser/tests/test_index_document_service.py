@@ -315,6 +315,26 @@ class Harness:
                 return hit.payload
         raise AssertionError(f"point for chunk {chunk.id} not found in store")
 
+    def payloads_for_document(
+        self, document_id, *, session_id: str = SESSION_ID
+    ) -> List[dict]:
+        """Все payload точек документа в сессии — тоже через публичный ``search``.
+
+        Запрос-вектор не влияет на состав выдачи (``top_k`` покрывает документ),
+        поэтому берётся детерминированный вектор от id документа.
+        """
+        hits = self.store.search(
+            _dense_vector(str(document_id)),
+            RetrievalFilters.scoped(
+                session_id,
+                TENANT_ID,
+                SPACE_ID,
+                document_id=str(document_id),
+            ),
+            top_k=1000,
+        )
+        return [hit.payload for hit in hits]
+
 
 # --------------------------------------------------------------------------- #
 # 1. Payload A.3 и счётчики результата
@@ -401,6 +421,18 @@ class TestPayload:
 
         assert harness.payload_for(chunks[0])["mime_type"] is None
 
+    def test_payload_document_version_matches_argument(self) -> None:
+        """A.3: ``document_version`` точки равен переданному аргументу."""
+        document_id = uuid4()
+        chunks = _chunks(document_id, 3, version=4)
+        harness = Harness()
+
+        harness.index(document_id, chunks, document_version=4)
+
+        payloads = harness.payloads_for_document(document_id)
+        assert len(payloads) == len(chunks)
+        assert {payload["document_version"] for payload in payloads} == {4}
+
     def test_missing_metadata_keys_become_none(self) -> None:
         """A.3: нет ключа в ``metadata`` → ``None``, а не ``KeyError``/``"None"``."""
         document_id = uuid4()
@@ -461,16 +493,13 @@ class TestIdempotency:
         assert result.deleted == 3
         assert harness.stats().points == 5
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "F-1 (tester-I3-T4): delete скоупится по document_version, а "
-            "REQ-8/ADR-002 требуют document_id+session_id. Открытое решение "
-            "архитектора: тест фиксирует ожидание ТЗ, а не молчаливое расхождение."
-        ),
-    )
     def test_new_version_removes_previous_version_points(self) -> None:
-        """REQ-8/ADR-002: переиндексация документа удаляет точки прошлой версии."""
+        """REQ-8/ADR-002: переиндексация документа вытесняет точки прошлой версии.
+
+        Скоуп ``delete`` — ``session_id`` + ``document_id`` без версии, поэтому
+        после индексации ``v2`` точек ``v1`` не остаётся (это ожидаемо, а не
+        утечка): версия — атрибут точки в payload, а не ключ удаления.
+        """
         document_id = uuid4()
         harness = Harness()
         harness.index(document_id, _chunks(document_id, 3), document_version=1)
@@ -481,6 +510,10 @@ class TestIdempotency:
 
         assert result.deleted == 3
         assert harness.stats().points == 3
+        payloads = harness.payloads_for_document(document_id)
+        assert len(payloads) == 3
+        assert {payload["document_version"] for payload in payloads} == {2}
+        assert 1 not in {payload["document_version"] for payload in payloads}
 
 
 # --------------------------------------------------------------------------- #
@@ -820,9 +853,32 @@ class TestSessionIsolation:
         assert harness.stats(SESSION_ID).points == 2
         assert harness.stats(OTHER_SESSION_ID).points == 1
 
+    def test_version_reindex_in_one_session_keeps_other_session(self) -> None:
+        """Версионный ``delete`` не выходит за пределы своей сессии (REQ-8)."""
+        document_id = uuid4()
+        harness = Harness()
+        harness.index(document_id, _chunks(document_id, 2), document_version=1)
+        harness.index(
+            document_id,
+            _chunks(document_id, 2),
+            session_id=OTHER_SESSION_ID,
+            document_version=1,
+        )
+
+        harness.index(
+            document_id, _chunks(document_id, 3, version=2), document_version=2
+        )
+
+        assert harness.stats(SESSION_ID).points == 3
+        assert harness.stats(OTHER_SESSION_ID).points == 2
+        other_payloads = harness.payloads_for_document(
+            document_id, session_id=OTHER_SESSION_ID
+        )
+        assert {payload["document_version"] for payload in other_payloads} == {1}
+
 
 class TestDeleteScope:
-    """Скоуп ``delete``: session + document (+ version) + tenant/space."""
+    """Скоуп ``delete``: ``session_id`` + ``document_id`` (+ tenant/space), без версии."""
 
     def test_delete_filter_carries_full_scope(self) -> None:
         document_id = uuid4()
@@ -839,8 +895,26 @@ class TestDeleteScope:
         assert filters.tenant_id == TENANT_ID
         assert filters.space_id == SPACE_ID
         assert filters.document_id == str(document_id)
-        assert filters.document_version == 3
+        # REQ-8: версия не входит в ключ удаления — иначе прошлая версия
+        # документа осталась бы в коллекции рядом с новой.
+        assert filters.document_version is None
         assert filters.block_types == ()
+
+    def test_reindex_does_not_touch_other_document_in_same_session(self) -> None:
+        """``delete`` ограничен ``document_id``: соседний документ не затронут."""
+        document_id = uuid4()
+        other_document_id = uuid4()
+        harness = Harness()
+        harness.index(other_document_id, _chunks(other_document_id, 2), document_version=1)
+        harness.index(document_id, _chunks(document_id, 1), document_version=1)
+
+        harness.index(
+            document_id, _chunks(document_id, 2, version=2), document_version=2
+        )
+
+        assert harness.stats().points == 4
+        assert len(harness.payloads_for_document(other_document_id)) == 2
+        assert len(harness.payloads_for_document(document_id)) == 2
 
     def test_delete_precedes_upsert(self) -> None:
         """Порядок «delete → upsert» (REQ-8): иначе повторная индексация дублирует."""

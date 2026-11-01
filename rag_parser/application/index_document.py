@@ -10,9 +10,13 @@
 1. валидация аргументов — **до** любых побочных эффектов;
 2. расчёт всех dense- и sparse-векторов батчами (ошибка провайдера здесь
    не должна оставить хранилище в полуразобранном состоянии);
-3. ``delete`` точек этого документа/версии в этой сессии (идемпотентность,
-   REQ-8/AC-2);
+3. ``delete`` точек этого документа в этой сессии — **всех версий**
+   (идемпотентность, REQ-8/AC-2);
 4. ``upsert`` новых точек.
+
+Скоуп удаления — ``session_id`` + ``document_id``, без ``document_version``:
+повторная индексация документа вытесняет предыдущую версию (REQ-8, ADR-002),
+а версия остаётся атрибутом точки в payload (A.3) для фильтрации поиска.
 
 Payload строится **новым dict на каждую точку** ровно по таблице A.3:
 ``chunk.metadata`` только читается, ``text`` (raw) и ``text_for_embedding``
@@ -147,7 +151,9 @@ class IndexDocumentService:
             session_id: сессия индексации; входит в скоуп удаления и payload.
             filename: имя исходного файла (payload A.3).
             mime_type: MIME-тип или ``None`` (payload A.3).
-            document_version: версия документа; старая версия не удаляется.
+            document_version: версия документа; в payload новых точек, а
+                старые версии того же документа в этой сессии вытесняются
+                (REQ-8/ADR-002: ``delete`` по ``document_id``+``session_id``).
 
         Returns:
             :class:`IndexResult` со счётчиками и длительностью.
@@ -171,13 +177,15 @@ class IndexDocumentService:
 
         tenant_id = self._settings.DEFAULT_TENANT_ID
         space_id = self._settings.DEFAULT_SPACE_ID
-        # Валидация скоупа до побочных эффектов (RISK-6, M-01).
-        filters = RetrievalFilters.scoped(
+        # Скоуп удаления валидируется до побочных эффектов (RISK-6, M-01).
+        # REQ-8/ADR-002: документ принадлежит сессии целиком, поэтому
+        # document_version в фильтр НЕ попадает — переиндексация новой
+        # версии вытесняет точки предыдущей, а не сосуществует с ними.
+        delete_filters = RetrievalFilters.scoped(
             session_id,
             tenant_id,
             space_id,
             document_id=document_id,
-            document_version=document_version,
         )
         self._validate_chunks(
             items,
@@ -212,7 +220,7 @@ class IndexDocumentService:
 
         # Только после успешного расчёта всех векторов: иначе ошибка
         # провайдера оставила бы документ без индекса (AC-3).
-        deleted = self._store.delete(filters)
+        deleted = self._store.delete(delete_filters)
         indexed = self._store.upsert(points)
         duration_ms = (time.perf_counter() - started) * 1000.0
 
