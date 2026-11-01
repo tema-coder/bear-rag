@@ -5,8 +5,15 @@
 breadcrumb-обогащением чанков, Child-Parent развёрткой выдачи и эвристикой
 визуальных заголовков, плюс Streamlit UI.
 
-Архитектура: модульный монолит. Только CPU (OCR-модели при наличии —
-CPU-режим), без векторной БД, без аутентикации (MVP), синхронный парсинг.
+Дополнительно — **векторный контур**: эмбеддинги чанков (Qwen3-Embedding +
+sparse), хранение в Qdrant (или in-memory) и гибридный поиск с реранком
+(RRF + Qwen3-Reranker). См. раздел «Векторный контур».
+
+Архитектура: модульный монолит, Clean Architecture
+(`core` → `application` → `infrastructure`/`api`). Только CPU. Парсинг —
+синхронный; векторный контур по умолчанию работает на in-memory хранилище
+(`VECTOR_STORE=memory`) и переключается на Qdrant явно. Аутентификации нет
+(MVP, non-goal).
 
 ## Возможности
 
@@ -30,12 +37,47 @@ CPU-режим), без векторной БД, без аутентикации
 - Гибридный чанкинг на `chonkie`: текст — `token` / `sentence` /
   `semantic` / `recursive`.
 - Пакетная обработка папки `input/` (см. «Пакетная обработка»).
+- **Векторный контур**: эмбеддинги чанков (Qwen3-Embedding + sparse
+  neural-sparse), хранение в Qdrant или in-memory, гибридный поиск
+  dense+sparse с клиентским RRF и опциональным реранком (Qwen3-Reranker).
+- Индексация и поиск: 5 REST-эндпоинтов (`/api/index`, `/api/search`,
+  `/api/models`), CLI `scripts.index_document`, вкладка «Индекс / Поиск» в UI.
 - REST API (FastAPI) и Streamlit UI.
+
+## Быстрый старт
+
+**Офлайн (без весов и Qdrant, ~2 минуты после установки зависимостей):**
+
+```bash
+pip install -r requirements.txt
+
+# индексация + поиск на детерминированных заглушках
+EMBEDDING_PROVIDER=stub SPARSE_PROVIDER=stub RERANKER_PROVIDER=stub \
+VECTOR_STORE=memory python -m rag_parser.scripts.index_document \
+    rag_parser/test_data/complex_structured.docx --search "таблица"
+
+# API и UI
+uvicorn rag_parser.main:app --port 8000
+streamlit run rag_parser/frontend/app.py --server.address 127.0.0.1
+```
+
+**Полный контур (реальные модели + Qdrant):**
+
+```bash
+PYTHON=.venv/bin/python deploy/scripts/setup-embeddings.sh install
+deploy/scripts/qdrant.sh up
+VECTOR_STORE=qdrant QDRANT_SPARSE_IDF=true \
+python -m rag_parser.scripts.index_document input/gost_report.docx \
+    --search "пожарная безопасность"
+```
+
+Подробности — «Векторный контур», «Конфигурация», `deploy/qdrant/README.md`.
 
 ## Требования
 
-- Python **3.10** (проверено на 3.10.21). 3.12 тоже работает, но требует
-  ручной установки с нарушением пинов dedoc — см. «Отклонения от ТЗ».
+- Python **3.10+** (рабочее окружение — 3.12.14; 3.10 проверялся ранее).
+  На 3.12 установка dedoc идёт с нарушением его пинов — см. «Отклонения от ТЗ»
+  и `deploy/scripts/setup-embeddings.sh`.
 - Системная библиотека `libmagic` (для `python-magic`, проверка типа файла).
 - **LibreOffice** — обязателен для `.doc`, `.odt`, `.rtf`
   (`sudo apt-get install libreoffice-writer libreoffice-calc`).
@@ -67,6 +109,10 @@ pip install -r requirements.txt
 
 # 5. Системная зависимость для .doc/.odt/.rtf
 sudo apt-get install libreoffice-writer libreoffice-calc
+
+# 6. ML-стек векторного контура: CPU-torch, numpy 1.26.4, chonkie,
+#    qdrant-client, tokie + прогрев токенайзера (идемпотентно)
+PYTHON=.venv/bin/python deploy/scripts/setup-embeddings.sh install
 ```
 
 Ключевое: **шаг 2 идёт первым** (иначе подтянутся CUDA-пакеты), а
@@ -121,12 +167,187 @@ Swagger UI: <http://localhost:8000/docs>.
 ## Запуск UI
 
 ```bash
-streamlit run frontend/app.py
+# из корня репозитория
+streamlit run rag_parser/frontend/app.py
 ```
 
 UI работает без запущенного API: парсер и чанкеры вызываются напрямую.
 Слайдер «Порог распознавания заголовков» (0.0–8.0, default 4.0) + кнопка
 «Перепарсить» — повторный разбор с новым порогом без перезагрузки файла.
+
+## Векторный контур: эмбеддинги + Qdrant + гибридный поиск
+
+Кроме парсинга сервис индексирует чанки в векторное хранилище и ищет по ним
+гибридно: dense (Qwen3-Embedding) + sparse (neural-sparse, Apache-2.0) →
+клиентский RRF → опциональный реранк (Qwen3-Reranker).
+
+### Два режима работы
+
+| Режим | ENV | Что нужно | Назначение |
+|---|---|---|---|
+| **Офлайн** (по умолчанию) | `VECTOR_STORE=memory` | ничего | разработка, тесты, UI без Qdrant |
+| **Полный** | `VECTOR_STORE=qdrant` | Qdrant + веса | реальный гибридный поиск |
+
+Для офлайна все провайдеры можно перевести на детерминированные заглушки:
+
+```bash
+EMBEDDING_PROVIDER=stub SPARSE_PROVIDER=stub RERANKER_PROVIDER=stub \
+VECTOR_STORE=memory python -m rag_parser.scripts.index_document report.docx --search "тест"
+```
+
+### Веса моделей (≈2.5 ГБ, один раз)
+
+```bash
+# CPU-torch + ML-стек + явный numpy 1.26.4 + прогрев токенайзера
+PYTHON=.venv/bin/python deploy/scripts/setup-embeddings.sh install
+
+# Проверка без сети (версии, numpy, вендоренный cl100k_base)
+PYTHON=.venv/bin/python deploy/scripts/setup-embeddings.sh --check-only
+```
+
+Веса скачиваются лениво при первом обращении к модели (HF-кэш
+`~/.cache/huggingface/hub`). Для закрытых репозиториев задайте `HF_TOKEN` в
+`.env`. Токенайзер `cl100k_base` вендорен в репозиторий
+(`chunkers/data/tiktoken/`), поэтому **семантический чанкинг и lexical-sparse
+работают офлайн**; скачивание tiktoken разрешается только явным
+`TIKTOKEN_ALLOW_DOWNLOAD=1`.
+
+Если HF CDN недоступен (в части сетей блокируется Xet-CDN
+`us.aws.cdn.hf.co`, ошибка `_ssl.c:993: handshake timed out`):
+
+- сначала попробуйте `HF_HUB_DISABLE_XET=1` (классический HTTP вместо Xet);
+- при устойчивой блокировке — прокси/VPN либо предварительно заполненный
+  HF-кэш (`~/.cache/huggingface/hub`) с **обязательной** сверкой каждого файла
+  с официальным API (`https://huggingface.co/api/models/<repo>/tree/main`:
+  `lfs.oid` — sha256, `oid` — git-blob sha1);
+- для полностью изолированного контура: `HF_HUB_OFFLINE=1` (все модели
+  должны уже быть в кэше).
+
+### Qdrant
+
+```bash
+deploy/scripts/qdrant.sh up       # docker compose up + ожидание /healthz
+deploy/scripts/qdrant.sh status   # health-check без docker
+deploy/scripts/qdrant.sh down     # volume qdrant_storage сохраняется
+```
+
+Стенд публикуется только на `127.0.0.1` (порты 6333/6334). Детали — в
+`deploy/qdrant/README.md`. Коллекция создаётся клиентом при первом
+`get_services()` (named-векторы `dense`/`sparse`, payload-индексы, при
+`QDRANT_SPARSE_IDF=true` — `modifier=idf`).
+
+Для работы через контейнер явно включите бэкенд (в `rag_parser/.env.example`
+уже выставлено `VECTOR_STORE=qdrant`, т.к. пример рассчитан на полный стенд):
+
+```bash
+VECTOR_STORE=qdrant QDRANT_SPARSE_IDF=true python -m rag_parser.scripts.index_document ...
+```
+
+### CLI
+
+```bash
+# Индексация + опциональный поиск; stdout — один JSON (parse/index/search)
+python -m rag_parser.scripts.index_document input/gost_report.docx \
+    --session-id demo --search "пожарная безопасность" --top-k 5
+
+# Без реранка и с явным document_id
+python -m rag_parser.scripts.index_document report.docx \
+    --document-id 3f1c… --no-rerank
+```
+
+Коды выхода: `0` успех, `2` аргументы/файл, `3` веса недоступны, `4` Qdrant
+недоступен, `5` нет чанков. Traceback печатается только с `--debug`.
+Повторный запуск идемпотентен: `document_id` по умолчанию — `uuid5` от пути.
+
+### HTTP API
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| `POST` | `/api/index/{document_id}` | индексировать ранее разобранный документ |
+| `POST` | `/api/search` | гибридный поиск (dense+sparse+RRF+rerank) |
+| `GET` | `/api/models` | `ModelInfo` трёх моделей + состояние Qdrant + `points` |
+| `DELETE` | `/api/index/{document_id}` | удалить документ из индекса (404, если нет) |
+| `DELETE` | `/api/index` | очистить индекс сессии |
+
+```bash
+# 1) разобрать документ (он попадёт в document_store)
+DOC_ID=$(curl -s -X POST http://localhost:8000/api/parse \
+    -F "file=@input/gost_report.docx" -F "chunking_type=recursive" \
+    | python -c "import json,sys; print(json.load(sys.stdin)['document_id'])")
+
+# 2) проиндексировать
+curl -X POST "http://localhost:8000/api/index/$DOC_ID" \
+    -H 'Content-Type: application/json' \
+    -d '{"session_id": "demo", "document_version": 1}'
+
+# 3) найти
+curl -X POST http://localhost:8000/api/search \
+    -H 'Content-Type: application/json' \
+    -d '{"query": "пожарная безопасность", "session_id": "demo", "top_k": 5, "rerank": true}'
+
+# 4) модели и статистика
+curl "http://localhost:8000/api/models?session_id=demo"
+```
+
+Ошибки — всегда `{"detail": "...", "error": "<код>"}` без traceback:
+
+| HTTP | `error` | Причина |
+|---|---|---|
+| 400 | `no_chunks`, `invalid_query`, `invalid_params`, `invalid_document_id` | нет чанков / пустой запрос / неверный ввод |
+| 404 | `not_found` | документ не разобран или нет в индексе |
+| 413 | `too_many_chunks`, `payload_too_large` | превышен лимит чанков/тела |
+| 503 | `qdrant_unavailable`, `model_unavailable` | внешний компонент недоступен |
+| 500 | `internal_error`, `configuration_error` | непредвиденная/конфигурационная ошибка |
+
+### Streamlit
+
+```bash
+# только loopback: у MVP нет аутентификации
+streamlit run rag_parser/frontend/app.py --server.address 127.0.0.1
+```
+
+Вкладка **«Индекс / Поиск»** работает без API: модели, индексация выбранного
+документа, поиск с таймингами, очистка индекса. При остановленном Qdrant
+блок моделей показывает `connected=false`, а операции возвращают
+человекочитаемую ошибку.
+
+### Безопасность (MVP)
+
+- Аутентификации **нет** (non-goal ТЗ): `session_id` — клиентский параметр,
+  изоляция сессий не является контролем доступа. Держите API на loopback и
+  не выставляйте наружу.
+- `QDRANT_API_KEY`/`HF_TOKEN` — только через `.env` (не логируются).
+- Логи структурированы (`index_*`, `search_*`, `model_loaded`,
+  `qdrant_unavailable`) и не содержат текста документов, запросов и секретов.
+
+### Латентность и память (CPU, live-прогон)
+
+Замеры на CPU (без GPU), Qdrant `v1.20.0` локально, документ
+`input/gost_report.docx` (**227 чанков**, dense 1024 + sparse):
+
+| Этап | Время | Комментарий |
+| --- | --- | --- |
+| parse + chunk (227) | 4.4 с | dedoc + recursive |
+| загрузка трёх моделей (первый раз) | ≈14 с | dense 1.2 ГБ, sparse 0.7 ГБ, rerank 1.2 ГБ |
+| индекс 227 чанков | 157 с | 8 dense-батчей, 29 sparse-батчей (≈0.7 с/чанк) |
+| поиск без реранка | 214 мс | embedding 198 мс + sparse 89 мс + Qdrant 20 мс |
+| поиск с реранком, 50 кандидатов | 45–50 с | реранк ≈44–49 с (CPU) |
+| поиск с реранком, 10 кандидатов | 7–9 с | рекомендуемый режим для UI/интерактива |
+| CLI: index + search (no-rerank) | 2 мин 35 с | код 0, RSS пик **5.7 ГБ** |
+| RSS пик в процессе с тремя моделями | **7.1 ГБ** | модели + активации; держите ≥8 ГБ RAM |
+
+Практические выводы:
+
+- для интерактивного поиска ставьте `RERANK_CANDIDATES=10` (или `rerank=false`):
+  50 кандидатов на CPU дают ~50 с на запрос;
+- индекс 10 000 чанков на CPU займёт ≈2 часа — для больших корпусов нужен GPU
+  либо предварительная пакетная индексация;
+- RSS ~7 ГБ при трёх загруженных моделях: на слабых хостах используйте
+  `SPARSE_PROVIDER=lexical` / `RERANKER_PROVIDER=stub` для экономии памяти;
+- **NFR по латентности реранка на CPU не достигается**: цель ≤2.5 с при 50
+  кандидатах, факт 45–50 с. Варианты: GPU, `RERANK_CANDIDATES=10` (~8–10 с)
+  или `rerank=false` (0.2–0.3 с). Это известное ограничение MVP (D-01),
+  вынесено в условия до прода.
 
 ## Конфигурация
 
@@ -153,6 +374,44 @@ UI работает без запущенного API: парсер и чанк�
 | `LOG_LEVEL`             | INFO                            | Уровень логирования                                                                        |
 | `DOC_STORE_MAX_ITEMS`   | 64                              | Сколько результатов хранить в памяти                                                       |
 | `SUPPORTED_EXTENSIONS`  | 14 шт.                          | Список поддерживаемых расширений                                                           |
+
+### Векторный контур
+
+| Переменная | По умолчанию | Описание |
+| --- | --- | --- |
+| `VECTOR_STORE` | `memory` | `memory` (офлайн) / `qdrant` (реальный стенд) |
+| `EMBEDDING_PROVIDER` | `qwen3` | `qwen3` / `stub` |
+| `EMBEDDING_MODEL_NAME` | `Qwen/Qwen3-Embedding-0.6B` | dense-модель |
+| `EMBEDDING_DIM` | 1024 | Размерность dense-вектора |
+| `EMBEDDING_DEVICE` / `EMBEDDING_DTYPE` | `auto` | `auto`/`cpu`/`cuda`, `auto`/`float32`/`float16` |
+| `EMBEDDING_BATCH_SIZE` | 32 | Чанков на вызов `embed_batch` |
+| `EMBEDDING_MAX_TOKENS` | 8192 | Усечение входа dense-модели |
+| `EMBEDDING_QUERY_INSTRUCTION` | (A.5) | Instruction-префикс **только** для query |
+| `EMBEDDING_REVISION` | пусто | Commit SHA для supply-chain пина |
+| `SPARSE_PROVIDER` | `neural_sparse` | `neural_sparse` / `splade` / `lexical` / `stub` |
+| `SPARSE_MODEL_NAME` | `opensearch-project/…multilingual-v1` | Apache-2.0 sparse-модель |
+| `SPARSE_MAX_TOKENS` | 512 | Усечение входа sparse |
+| `SPARSE_TOP_TERMS` | 256 | Максимум термов в sparse-векторе |
+| `SPARSE_BATCH_SIZE` | 8 | Батч sparse (logits ~106k → >32 = OOM) |
+| `RERANKER_PROVIDER` | `qwen3` | `qwen3` / `stub` |
+| `RERANKER_MODEL_NAME` | `Qwen/Qwen3-Reranker-0.6B` | Реранкер |
+| `RERANKER_MAX_TOKENS` | 2048 | Усечение пары (query, passage) |
+| `RERANK_CANDIDATES` | 50 | Сколько хитов отдаётся реранкеру |
+| `SEARCH_TOP_K` | 10 | Выдача по умолчанию (clamp ≤100) |
+| `SEARCH_PREFETCH_LIMIT` | 50 | Кандидатов из каждой ветки (clamp ≤200) |
+| `RRF_K` | 60 | Константа сглаживания RRF |
+| `QDRANT_MODE` | `server` | `server` (REST) / `local` (встроенный, для тестов) |
+| `QDRANT_URL` | `http://localhost:6333` | REST-адрес |
+| `QDRANT_COLLECTION` | `rag_dev` | Имя коллекции |
+| `QDRANT_SPARSE_IDF` | false | `modifier=idf` для sparse (сервер ≥1.10) |
+| `QDRANT_TIMEOUT_S` | 10 | Таймаут клиента |
+| `QDRANT_LOCAL_PATH` | пусто | Путь для `QDRANT_MODE=local` (пусто → `:memory:`) |
+| `MAX_CHUNKS_PER_DOCUMENT` | 10000 | Лимит чанков на документ (413 `too_many_chunks`) |
+| `HF_TOKEN` | пусто | Токен Hugging Face (секрет, не логируется) |
+| `HF_REQUIRE_PINNED_REVISION` | 0 | `1` — отказ старта без commit SHA ревизии |
+| `DEFAULT_SESSION_ID` | `default` | Сессия API/CLI по умолчанию |
+| `DEFAULT_TENANT_ID` / `DEFAULT_SPACE_ID` | (UUID) | Скоуп payload (MVP: без auth) |
+| `TIKTOKEN_ALLOW_DOWNLOAD` | 0 | `1` — разрешить скачивание BPE (иначе только вендор/кэш) |
 
 Настройки размера табличного чанка **нет**: по ТЗ табличный чанк всегда
 содержит ровно одну строку данных (см. «Таблицы»).
@@ -647,13 +906,22 @@ python -m rag_parser.scripts.process_input_folder \
 ## Тесты
 
 ```bash
-python -m pytest
-python -m pytest --cov=rag_parser.parsers --cov=rag_parser.chunkers --cov-report=term-missing
-python -m pytest --cov=rag_parser.parsers --cov=rag_parser.chunkers --cov-fail-under=80
+# Офлайн: сеть, веса и Qdrant не нужны (stub/in-memory)
+python -m pytest -m "not integration"
+
+# Live: веса + запущенный Qdrant; без них тесты честно skip'аются
+python -m pytest -m integration
+
+# Покрытие парсеров и чанкеров
+python -m pytest -m "not integration" \
+    --cov=rag_parser.parsers --cov=rag_parser.chunkers --cov-fail-under=80
 ```
 
-Актуально: **345 тестов, 4 пропущено**, покрытие `parsers/` и `chunkers/`
-выше 80% (проверяется командой выше). Фикстуры: `.docx`/`.xlsx` — через
+Актуально: **1775 passed / 15 skipped**, 17 падений — pre-existing и не
+связаны с векторным контуром (8 × `test_docling_converter` — нет пакета
+`docling`; 9 × `test_format_parity[gost_report.pdf]` — PDF-дельта).
+Контракт `VectorStore` единый: один и тот же набор тестов гоняется на
+`InMemoryVectorStore` и `QdrantVectorStore` (local mode, без Docker). Фикстуры: `.docx`/`.xlsx` — через
 python-docx/openpyxl, `.xls` — предсгенерирован (`test_data/sample.xls`,
 генератор — xlwt), PDF — собственный генератор без зависимостей (включая
 скан без текстового слоя для проверки 422).
@@ -665,15 +933,20 @@ python-docx/openpyxl, `.xls` — предсгенерирован (`test_data/sa
 
 ```
 rag_parser/
-├── api/            # FastAPI: схемы (TreeNode, ChunkResponse), фабрика DedocParser, роуты
+├── api/            # FastAPI: роуты parse/index/search/models, схемы, ошибки,
+│                   # composition root, структурные логи
+├── application/    # use case-ы: IndexDocumentService, SearchService, DTO
+├── core/           # ports (ABC+DTO), entities, errors, config, retrieval, tokenization
+├── infrastructure/ # эмбеддинги/спарс/реранк Qwen3+stub, vector_store (memory+Qdrant), фабрики
 ├── parsers/        # dedoc_parser (единственный) + dedoc_tree + merged_cells
 │                   # + header_promoter + pdf_bbox_guard + pdf_via_docx
 │                   # + препроцессоры html/markdown/xml/text
-├── chunkers/       # token, sentence, semantic, recursive, table (chonkie) + hybrid + breadcrumb
-├── frontend/       # Streamlit UI (дерево, скачивание)
-├── core/           # config, interfaces (DocumentNode, Chunk), retrieval (Child-Parent)
-├── scripts/        # Генерация тестового DOCX + пакетная обработка папки input/
-│                   # + debug_*: html_tables, pdf_via_docx, table_duplication
+├── chunkers/       # token, sentence, semantic, recursive, table (chonkie)
+│                   # + hybrid + breadcrumb + chonkie_embeddings (адаптер провайдера)
+│                   # + data/tiktoken (вендоренный BPE cl100k_base)
+├── frontend/       # Streamlit UI: разбор + вкладка «Индекс / Поиск»
+├── scripts/        # index_document (CLI), qdrant_healthcheck, пакетная обработка,
+│                   # генерация тестовых данных, debug_*
 ├── test_data/      # complex_structured.docx, merged_cells.xlsx, sample.xls
 ├── output/         # Результаты dedoc (в .gitignore)
 ├── tests/          # test_dedoc_tree, test_merged_cells, test_header_promoter,
