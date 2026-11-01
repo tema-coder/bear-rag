@@ -23,6 +23,17 @@ vectors»), иначе поиск деградирует молча.
 ``QDRANT_API_KEY`` читается только через ``SecretStr.get_secret_value()`` и
 передаётся заголовком ``api-key``; в stdout/stderr/JSON значение не попадает.
 
+Границы доверия (security-I3-T3, L-02…L-05):
+
+* редиректы **запрещены**: ``api-key`` не должен уезжать на другой origin
+  (3xx → ``bad_response``, exit 5);
+* ``QDRANT_URL`` с userinfo не печатается: в отчёт попадают только схема, host,
+  port и path (query/fragment/userinfo срезаются);
+* схема допускается только ``http``/``https``, иначе ``unsupported_scheme``
+  (exit 5) — это же обоснование снимает bandit B310;
+* невалидный ENV не даёт traceback: ``Settings()`` ленивый, ошибка
+  конфигурации → одна строка ``error=invalid_configuration field=...`` (exit 5).
+
 Запуск::
 
     python -m rag_parser.scripts.qdrant_healthcheck [--json] [--quiet]
@@ -36,18 +47,23 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from urllib import error as urllib_error
 from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
-from rag_parser.core.config import Settings
 from rag_parser.infrastructure.vector_store.schema import (
     DENSE_VECTOR_NAME,
     SPARSE_VECTOR_NAME,
 )
 
+if TYPE_CHECKING:  # pragma: no cover - только для аннотаций
+    # Импорт ``Settings`` ленивый: ``core.config`` создаёт ``Settings()`` на
+    # уровне модуля и падает на невалидном ENV ещё до входа в CLI (L-05).
+    from rag_parser.core.config import Settings
+
 __all__ = [
+    "ALLOWED_SCHEMES",
     "DENSE_VECTOR_NAME",
     "SPARSE_VECTOR_NAME",
     "EXIT_BAD_RESPONSE",
@@ -55,6 +71,7 @@ __all__ = [
     "EXIT_OK",
     "EXIT_QDRANT_UNAVAILABLE",
     "EXIT_SCHEMA_MISMATCH",
+    "INVALID_CONFIGURATION",
     "STATUS_BAD_RESPONSE",
     "STATUS_COLLECTION_NOT_FOUND",
     "STATUS_OK",
@@ -64,6 +81,7 @@ __all__ = [
     "check",
     "healthz_reachable",
     "main",
+    "sanitize_url",
 ]
 
 # --- Коды возврата (спека I3-T3 §2) -----------------------------------------
@@ -79,6 +97,12 @@ STATUS_QDRANT_UNAVAILABLE = "qdrant_unavailable"
 STATUS_COLLECTION_NOT_FOUND = "collection_not_found"
 STATUS_SCHEMA_MISMATCH = "collection_schema_mismatch"
 STATUS_BAD_RESPONSE = "bad_response"
+
+#: Токен ошибки конфигурации (L-05): невалидный ENV, а не ответ сервера.
+INVALID_CONFIGURATION = "invalid_configuration"
+
+#: Allowlist схем (L-04): ``file://``, ``ftp://`` и прочее не поддерживаются.
+ALLOWED_SCHEMES = frozenset({"http", "https"})
 
 #: Неизменяемая таблица «статус → код возврата».
 EXIT_CODES: Mapping[str, int] = MappingProxyType(
@@ -152,6 +176,75 @@ def _base_url(url: str) -> str:
     return url.strip().rstrip("/")
 
 
+def _url_scheme(url: str) -> str:
+    """Схема URL в нижнем регистре; пустая строка для невалидного значения."""
+    try:
+        return urllib_parse.urlsplit(str(url or "").strip()).scheme.lower()
+    except ValueError:  # pragma: no cover - urlsplit редко бросает ValueError
+        return ""
+
+
+def sanitize_url(url: str) -> str:
+    """URL для отчёта: только схема, host, port и path (L-03).
+
+    Срезаются userinfo (``user:pass@``), query и fragment: пароль из
+    ``QDRANT_URL`` не должен попасть в stdout/JSON/CI-лог. Невалидное значение
+    (нет host, не разбирается) → пустая строка: печатать «как есть» нельзя.
+    """
+    try:
+        parts = urllib_parse.urlsplit(str(url or "").strip())
+    except ValueError:  # pragma: no cover - urlsplit редко бросает ValueError
+        return ""
+    host = parts.hostname or ""
+    if not host:
+        return ""
+    try:
+        port = parts.port
+    except ValueError:
+        # Кривой порт: не печатаем его вовсе (в исходной строке может быть
+        # userinfo, поэтому исходник не возвращаем).
+        port = None
+    netloc = f"[{host}]" if ":" in host else host  # IPv6 — в скобках
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return urllib_parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def _require_allowed_scheme(url: str) -> None:
+    """Allowlist схем (L-04): всё, кроме ``http``/``https``, — ``ValueError``."""
+    scheme = _url_scheme(url)
+    if scheme not in ALLOWED_SCHEMES:
+        raise ValueError(f"unsupported URL scheme: {scheme or '<none>'}")
+
+
+class _NoRedirectHandler(urllib_request.HTTPRedirectHandler):
+    """Запрет автоматических редиректов (L-02).
+
+    ``urllib`` по умолчанию на 3xx создаёт **новый** запрос с теми же
+    заголовками, т.е. пересылает ``api-key`` на чужой origin. Отказ
+    (``redirect_request`` → ``None``) означает, что цепочка обработчиков
+    доходит до ``HTTPDefaultErrorHandler`` и отдаёт ``HTTPError`` с кодом 3xx:
+    вызывающий видит код ответа, а повторного запроса не происходит.
+    """
+
+    def redirect_request(
+        self,
+        req: urllib_request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+#: Открыватель без редиректов; один на модуль (состояния/куки в нём нет).
+#: ``_require_allowed_scheme`` вызывается до ``open`` (см. :func:`_get`), что и
+#: закрывает bandit B310: URL не пользовательский, схема проверена allowlist'ом.
+_OPENER = urllib_request.build_opener(_NoRedirectHandler)
+
+
 def _auth_headers(api_key: Any) -> dict[str, str]:
     """Заголовок ``api-key`` только для непустого ключа.
 
@@ -169,11 +262,13 @@ def _get(url: str, headers: Mapping[str, str], timeout: float) -> _Response:
     """GET без исключений на HTTP-кодах; сетевые ошибки — ``OSError``.
 
     ``urllib`` бросает ``HTTPError`` на 4xx/5xx — это валидный ответ сервера,
-    поэтому он превращается в :class:`_Response`, а не в исключение.
+    поэтому он превращается в :class:`_Response`, а не в исключение. Редиректы
+    запрещены (:class:`_NoRedirectHandler`), 3xx приходит сюда как код ответа.
     """
+    _require_allowed_scheme(url)
     request = urllib_request.Request(url, headers=dict(headers), method="GET")
     try:
-        with urllib_request.urlopen(request, timeout=timeout) as response:
+        with _OPENER.open(request, timeout=timeout) as response:  # nosec B310
             return _Response(int(response.status), response.read())
     except urllib_error.HTTPError as exc:
         return _Response(int(exc.code), b"")
@@ -212,14 +307,22 @@ def _probe_version(base: str, headers: Mapping[str, str], timeout: float) -> Opt
 
 def healthz_reachable(settings: Settings) -> bool:
     """Пинг ``/healthz`` без вывода — ожидание старта контейнера в ``up``."""
+    raw_base = _base_url(settings.QDRANT_URL)
+    if _url_scheme(raw_base) not in ALLOWED_SCHEMES:
+        return False
+    base = sanitize_url(raw_base)
+    if not base:
+        return False
     headers = _auth_headers(settings.QDRANT_API_KEY)
     try:
         response = _get(
-            f"{_base_url(settings.QDRANT_URL)}/healthz",
+            f"{base}/healthz",
             headers,
             float(settings.QDRANT_TIMEOUT_S),
         )
-    except OSError:
+    except (OSError, ValueError):
+        # ValueError — кривой URL/схема (I-06): ожидание не должно падать
+        # traceback'ом, ``up`` просто сообщит, что сервер не ответил.
         return False
     return response.status == 200
 
@@ -227,9 +330,11 @@ def healthz_reachable(settings: Settings) -> bool:
 def check(settings: Settings) -> HealthReport:
     """Выполняет проверки §2 и возвращает отчёт (исключений не бросает).
 
-    ``settings`` не мутируется: отчёт — новый объект.
+    ``settings`` не мутируется: отчёт — новый объект. В отчёт попадает только
+    санитизированный URL (:func:`sanitize_url`) — без userinfo/query.
     """
-    base = _base_url(settings.QDRANT_URL)
+    raw_base = _base_url(settings.QDRANT_URL)
+    base = sanitize_url(raw_base)
     collection = settings.QDRANT_COLLECTION
     timeout = float(settings.QDRANT_TIMEOUT_S)
     headers = _auth_headers(settings.QDRANT_API_KEY)
@@ -239,17 +344,31 @@ def check(settings: Settings) -> HealthReport:
             status=status, url=base, collection=collection, **kwargs
         )
 
+    if _url_scheme(raw_base) not in ALLOWED_SCHEMES:
+        # L-04: file://, ftp:// и прочее не открываем вовсе.
+        return report(STATUS_BAD_RESPONSE, detail="unsupported_scheme")
+    if not base:
+        return report(STATUS_BAD_RESPONSE, detail="invalid_url")
+
     try:
         health = _get(f"{base}/healthz", headers, timeout)
+        if 300 <= health.status < 400:
+            # L-02: редирект не считается успехом — ключ никуда не ушёл,
+            # но доверять ответу нельзя.
+            return report(
+                STATUS_BAD_RESPONSE, detail=f"redirect_http_{health.status}"
+            )
         if health.status != 200:
             return report(
                 STATUS_QDRANT_UNAVAILABLE, detail=f"healthz_http_{health.status}"
             )
         response = _get(_collection_url(base, collection), headers, timeout)
-    except (urllib_error.URLError, TimeoutError, OSError) as exc:
+    except (urllib_error.URLError, TimeoutError, OSError, ValueError) as exc:
         # Только класс ошибки: сообщение urllib содержит URL и не нужно в отчёте.
         return report(STATUS_QDRANT_UNAVAILABLE, detail=type(exc).__name__)
 
+    if 300 <= response.status < 400:
+        return report(STATUS_BAD_RESPONSE, detail=f"redirect_http_{response.status}")
     if response.status == 404:
         return report(STATUS_COLLECTION_NOT_FOUND, detail="collection_http_404")
     if response.status == 401 or response.status == 403:
@@ -310,13 +429,16 @@ def check(settings: Settings) -> HealthReport:
 
 def _format_human(report: HealthReport) -> str:
     """Человекочитаемый вывод: по строке на факт, без секретов."""
-    lines = [
-        f"status: {report.status}",
-        f"url: {report.url}",
-        f"collection: {report.collection}",
-        f"dense: {'yes' if report.dense else 'no'}",
-        f"sparse: {'yes' if report.sparse else 'no'}",
-    ]
+    lines = [f"status: {report.status}"]
+    if report.url:
+        lines.append(f"url: {report.url}")
+    lines.extend(
+        [
+            f"collection: {report.collection}",
+            f"dense: {'yes' if report.dense else 'no'}",
+            f"sparse: {'yes' if report.sparse else 'no'}",
+        ]
+    )
     if report.points_count is not None:
         lines.append(f"points_count: {report.points_count}")
     if report.version is not None:
@@ -347,21 +469,79 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _config_error_fields(exc: BaseException) -> tuple[str, ...]:
+    """Имена полей невалидной конфигурации — **без значений** (L-05).
+
+    ``pydantic.ValidationError.errors()`` содержит ``input_value``; его нельзя
+    печатать (оператор мог положить ключ не в ту переменную). Берём только
+    ``loc``.
+    """
+    errors = getattr(exc, "errors", None)
+    if not callable(errors):
+        return ()
+    try:
+        raw = errors()
+    except Exception:  # noqa: BLE001 - отчёт не должен падать на отчёте  # pragma: no cover
+        return ()
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return ()
+    names: list[str] = []
+    for item in raw:
+        loc = item.get("loc") if isinstance(item, Mapping) else None
+        if not isinstance(loc, Sequence) or isinstance(loc, (str, bytes)):
+            continue
+        name = ".".join(str(part) for part in loc)
+        if name and name not in names:
+            names.append(name)
+    return tuple(names)
+
+
+def _emit_config_error(
+    exc: BaseException, *, quiet: bool, as_json: bool
+) -> int:
+    """Одна диагностическая строка вместо traceback (REQ-17, L-05)."""
+    fields = _config_error_fields(exc)
+    if not quiet:
+        if as_json:
+            payload = {
+                "status": STATUS_BAD_RESPONSE,
+                "error": INVALID_CONFIGURATION,
+                "invalid_fields": list(fields),
+            }
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            suffix = f" field={','.join(fields)}" if fields else ""
+            print(f"error={INVALID_CONFIGURATION}{suffix}")
+    return EXIT_BAD_RESPONSE
+
+
 def main(
     argv: Optional[Sequence[str]] = None, settings: Optional[Settings] = None
 ) -> int:
     """CLI-точка входа: всегда возвращает код, никогда не печатает traceback."""
     args = _build_parser().parse_args(argv)
-    resolved = settings if settings is not None else Settings()
+    if settings is None:
+        # Ленивый импорт и ленивое создание Settings: ``core.config``
+        # инстанцирует ``Settings()`` на уровне модуля и на невалидном ENV
+        # бросает ValidationError ещё до входа в CLI (L-05).
+        try:
+            from rag_parser.core.config import Settings as SettingsClass
+
+            resolved = SettingsClass()
+        except Exception as exc:  # noqa: BLE001 - REQ-17: без traceback в выводе
+            return _emit_config_error(exc, quiet=args.quiet, as_json=args.json)
+    else:
+        resolved = settings
 
     try:
         report = check(resolved)
     except Exception as exc:  # noqa: BLE001 - REQ-17: без traceback в выводе
         # Сюда попадают только баги самого health-check. Печатаем класс
-        # ошибки (не сообщение: в нём может быть URL/детали среды).
+        # ошибки (не сообщение: в нём может быть URL/детали среды) и
+        # санитизированный URL (без userinfo/query).
         report = HealthReport(
             status=STATUS_BAD_RESPONSE,
-            url=_base_url(resolved.QDRANT_URL),
+            url=sanitize_url(_base_url(resolved.QDRANT_URL)),
             collection=resolved.QDRANT_COLLECTION,
             detail=type(exc).__name__,
         )

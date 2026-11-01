@@ -1,7 +1,9 @@
 # =============================================================================
 # Qdrant для локального стенда векторного контура (REQ-18, RISK-7).
 #
-# Запуск:  deploy/scripts/qdrant.sh up      (или `docker compose -f ... up -d`)
+# Запуск:  deploy/scripts/qdrant.sh up      (рекомендуется: подхватывает
+#                                            корневой .env и проверяет ключ)
+#          docker compose --env-file ../../.env -f ... up -d
 # Статус:  deploy/scripts/qdrant.sh status  (health-check без docker)
 #
 # Образ закреплён ТЕГОМ И DIGEST: тег сам по себе мутабелен, digest фиксирует
@@ -23,6 +25,10 @@
 # `unhealthy` — ложный сигнал хуже его отсутствия. Проверка выполняется с
 # хоста по HTTP (stdlib), см. rag_parser/scripts/qdrant_healthcheck.py:
 #   /healthz  +  наличие `dense`/`sparse` в схеме коллекции.
+#
+# ВНИМАНИЕ (security-I3-T3, I-03): `docker compose config` печатает
+# QDRANT__SERVICE__API_KEY в открытом виде. Не запускать `config` с реальным
+# ключом в CI/логах и не коммитить его вывод — см. deploy/qdrant/README.md.
 # =============================================================================
 services:
   qdrant:
@@ -30,12 +36,36 @@ services:
     restart: unless-stopped
     ports:
       # 6333 — REST/HTTP (health-check, коллекции), 6334 — gRPC (клиент).
-      - "6333:6333"
-      - "6334:6334"
+      #
+      # M-01 (security-I3-T3): публикуем ТОЛЬКО на loopback. Qdrant без ключа
+      # отдаёт все коллекции, а payload содержит `text` документов, поэтому
+      # `0.0.0.0` сделал бы стенд доступным любому узлу сети: чтение, удаление
+      # коллекций и запись своих точек без аутентификации.
+      #
+      # Внешний доступ — только осознанно: задать QDRANT_HOST_BIND=0.0.0.0
+      # (в окружении/корневом `.env`, см. deploy/qdrant/README.md) И непустой
+      # QDRANT_API_KEY, И TLS-терминацию на прокси. Если ключ пуст, а bind не
+      # loopback, `deploy/scripts/qdrant.sh up` печатает предупреждение.
+      - "${QDRANT_HOST_BIND:-127.0.0.1}:6333:6333"
+      - "${QDRANT_HOST_BIND:-127.0.0.1}:6334:6334"
+    env_file:
+      # L-01 (security-I3-T3): compose ищет `.env` в каталоге СВОЕГО файла,
+      # поэтому ключ из корневого `.env` в интерполяцию не попадал —
+      # «ложное ощущение аутентификации». Здесь переменные корневого `.env`
+      # попадают в контейнер (единый источник конфигурации), а для
+      # интерполяции `${...}` выше qdrant.sh добавляет `--env-file <repo>/.env`.
+      # `required: false` — файла может не быть (CI, чистый клон): compose
+      # остаётся валидным. Локальный `./.env` перекрывает корневой.
+      - path: ../../.env
+        required: false
+      - path: ./.env
+        required: false
     environment:
       # Пустой ключ = локальный режим без аутентификации. Значение приходит из
       # ENV/`.env` и нигде не печатается; в git секрет не попадает.
-      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}
+      # Вложенный дефолт: ключ подхватывается и под именем Qdrant, и под
+      # коротким именем из `.env.example`.
+      QDRANT__SERVICE__API_KEY: ${QDRANT__SERVICE__API_KEY:-${QDRANT_API_KEY:-}}
       QDRANT__LOG_LEVEL: INFO
     volumes:
       # Named volume: коллекции переживают `down` и пересоздание контейнера.

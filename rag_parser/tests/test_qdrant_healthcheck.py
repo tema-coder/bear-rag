@@ -9,6 +9,7 @@ traceback'ов (REQ-17) — то, что реально можно провер�
 from __future__ import annotations
 
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -51,6 +52,9 @@ class StubState:
     root_body: Optional[bytes] = None
     delay_s: float = 0.0
     requests: list = field(default_factory=list)
+    # L-02: 3xx с указанным Location (для проверки, что редирект не следует).
+    healthz_redirect_to: Optional[str] = None
+    collection_redirect_to: Optional[str] = None
 
 
 class _StubHandler(BaseHTTPRequestHandler):
@@ -71,6 +75,9 @@ class _StubHandler(BaseHTTPRequestHandler):
             time.sleep(state.delay_s)
 
         if self.path == "/healthz":
+            if state.healthz_redirect_to is not None:
+                self._redirect(state.healthz_redirect_to)
+                return
             self._send(state.healthz_status, {"title": "qdrant"})
             return
         if self.path == "/":
@@ -85,6 +92,9 @@ class _StubHandler(BaseHTTPRequestHandler):
                 )
             return
         if self.path == f"/collections/{COLLECTION}":
+            if state.collection_redirect_to is not None:
+                self._redirect(state.collection_redirect_to)
+                return
             if state.collection_status != 200:
                 self._send(state.collection_status, {"status": {"error": "stub"}})
                 return
@@ -94,6 +104,13 @@ class _StubHandler(BaseHTTPRequestHandler):
             self._send(200, self._collection_payload(state))
             return
         self._send(404, {"status": {"error": "not found"}})
+
+    def _redirect(self, location: str) -> None:
+        """302 с ``Location``: проверяем, что клиент за ним не пойдёт."""
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     @staticmethod
     def _collection_payload(state: StubState) -> dict:
@@ -131,23 +148,45 @@ class _Stub:
     state: StubState
 
 
-@pytest.fixture
-def stub():
-    state = StubState()
+def _spawn_stub(state: Optional[StubState] = None) -> tuple[ThreadingHTTPServer, _Stub]:
+    """Поднимает стаб на loopback (порт 0) — без сети и Docker."""
     server = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
     server.daemon_threads = True
-    server.state = state  # type: ignore[attr-defined]
+    server.state = state if state is not None else StubState()  # type: ignore[attr-defined]
     thread = threading.Thread(
         target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
     )
     thread.start()
+    server.thread = thread  # type: ignore[attr-defined]
     url = f"http://127.0.0.1:{server.server_address[1]}"
+    return server, _Stub(url=url, state=server.state)  # type: ignore[attr-defined]
+
+
+def _stop_stub(server: ThreadingHTTPServer) -> None:
+    server.shutdown()
+    server.server_close()
+    server.thread.join(timeout=5)  # type: ignore[attr-defined]
+
+
+@pytest.fixture
+def stub():
+    server, handle = _spawn_stub()
     try:
-        yield _Stub(url=url, state=state)
+        yield handle
     finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+        _stop_stub(server)
+
+
+@pytest.fixture
+def stub_pair():
+    """(qdrant, «чужой» origin): проверяем, что редирект не уводит api-key."""
+    qdrant_server, qdrant = _spawn_stub()
+    attacker_server, attacker = _spawn_stub()
+    try:
+        yield qdrant, attacker
+    finally:
+        _stop_stub(qdrant_server)
+        _stop_stub(attacker_server)
 
 
 def _unused_port() -> int:
@@ -462,6 +501,317 @@ def test_healthz_reachable_false_on_bad_status(stub: _Stub) -> None:
 def test_healthz_reachable_false_on_closed_port() -> None:
     url = f"http://127.0.0.1:{_unused_port()}"
     assert hc.healthz_reachable(_settings(url, timeout=0.5)) is False
+
+
+def test_healthz_reachable_false_on_bad_scheme() -> None:
+    """``up`` не должен падать traceback'ом на ``ftp://`` (I-06)."""
+    assert hc.healthz_reachable(_settings("ftp://127.0.0.1:1")) is False
+
+
+# --------------------------------------------------------------------------- #
+# 10. L-02: редирект не уносит api-key на чужой origin
+# --------------------------------------------------------------------------- #
+def test_healthz_redirect_is_not_followed(stub_pair, capsys) -> None:
+    """302 на ``/healthz`` → exit 5, к «чужому» origin запроса нет."""
+    qdrant, attacker = stub_pair
+    qdrant.state.healthz_redirect_to = f"{attacker.url}/healthz"
+
+    code = hc.main(["--json"], settings=_settings(qdrant.url, api_key=API_KEY_VALUE))
+    captured = capsys.readouterr()
+
+    assert code == hc.EXIT_BAD_RESPONSE == 5
+    payload = json.loads(captured.out)
+    assert payload["status"] == "bad_response"
+    assert payload["detail"] == "redirect_http_302"
+    # Главное: api-key не ушёл на второй origin.
+    assert attacker.state.requests == []
+    assert API_KEY_VALUE not in captured.out + captured.err
+    assert "Traceback" not in captured.out + captured.err
+
+
+def test_collection_redirect_is_bad_response(stub_pair, capsys) -> None:
+    """Редирект на коллекции — тоже bad_response, а не «ok»/«unavailable»."""
+    qdrant, attacker = stub_pair
+    qdrant.state.collection_redirect_to = f"{attacker.url}/collections/{COLLECTION}"
+
+    code = hc.main(["--json"], settings=_settings(qdrant.url, api_key=API_KEY_VALUE))
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 5
+    assert payload["detail"] == "redirect_http_302"
+    assert attacker.state.requests == []
+
+
+# --------------------------------------------------------------------------- #
+# 11. L-03: userinfo/query в QDRANT_URL не печатаются
+# --------------------------------------------------------------------------- #
+def test_sanitize_url_strips_userinfo_and_query() -> None:
+    """В отчёт попадают только схема, host, port и path."""
+    assert (
+        hc.sanitize_url("http://user:secret@127.0.0.1:6333/")
+        == "http://127.0.0.1:6333/"
+    )
+    assert (
+        hc.sanitize_url("https://qdrant.local:6333/collections/x?api-key=secret#f")
+        == "https://qdrant.local:6333/collections/x"
+    )
+    assert hc.sanitize_url("http://[::1]:6333") == "http://[::1]:6333"
+    assert hc.sanitize_url("http://user:secret@127.0.0.1:notaport") == (
+        "http://127.0.0.1"
+    )
+    assert hc.sanitize_url("http://") == ""
+    assert hc.sanitize_url("") == ""
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_userinfo_url_is_not_printed(stub: _Stub, capsys, as_json: bool) -> None:
+    """Пароль из URL не попадает ни в JSON, ни в текст, ни в stderr."""
+    url = stub.url.replace("http://", "http://user:SUPERSECRET@")
+
+    code = hc.main(["--json"] if as_json else [], settings=_settings(url))
+    captured = capsys.readouterr()
+
+    assert code == 0
+    assert "SUPERSECRET" not in captured.out + captured.err
+    assert "user:" not in captured.out
+    if as_json:
+        assert json.loads(captured.out)["url"] == stub.url
+
+
+def test_userinfo_url_is_not_printed_on_failure(capsys) -> None:
+    """Даже при сетевой ошибке URL печатается без кредов."""
+    port = _unused_port()
+    url = f"http://user:SUPERSECRET@127.0.0.1:{port}"
+    code = hc.main(["--json"], settings=_settings(url, timeout=0.5))
+    captured = capsys.readouterr()
+
+    assert code == 2
+    assert "SUPERSECRET" not in captured.out + captured.err
+    assert "user:" not in captured.out
+    assert json.loads(captured.out)["url"] == f"http://127.0.0.1:{port}"
+
+
+# --------------------------------------------------------------------------- #
+# 12. L-04: allowlist схем (bandit B310)
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ftp://127.0.0.1:1",
+        "file:///etc/passwd",
+        "gopher://127.0.0.1:1",
+        "not a url",
+        "/collections/rag_dev",
+    ],
+)
+def test_unsupported_scheme_is_bad_response(url: str, capsys) -> None:
+    """Только http/https: остальное → ``unsupported_scheme`` (exit 5)."""
+    code = hc.main(["--json"], settings=_settings(url, timeout=0.5))
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+
+    assert code == hc.EXIT_BAD_RESPONSE == 5
+    assert payload["detail"] == "unsupported_scheme"
+    assert "Traceback" not in captured.out + captured.err
+
+
+def test_http_url_without_host_is_invalid_url(capsys) -> None:
+    """``http://`` без host — ``invalid_url``, а не попытка запроса."""
+    code = hc.main(["--json"], settings=_settings("http://", timeout=0.5))
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 5
+    assert payload["detail"] == "invalid_url"
+
+
+# --------------------------------------------------------------------------- #
+# 13. L-05: невалидный ENV — код возврата, а не traceback
+# --------------------------------------------------------------------------- #
+def _run_cli(*args: str, env: Optional[dict[str, str]] = None):
+    """CLI в подпроцессе: именно там модульный ``Settings()`` падал трейсбеком."""
+    return subprocess.run(
+        [sys.executable, "-m", "rag_parser.scripts.qdrant_healthcheck", *args],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, **(env or {})},
+    )
+
+
+BROKEN_VALUE = "not-a-number-XYZZY"
+
+
+def test_invalid_env_json_has_no_traceback() -> None:
+    """``QDRANT_TIMEOUT_S=abc`` → exit 5, одна JSON-диагностика, без traceback."""
+    result = _run_cli("--json", env={"QDRANT_TIMEOUT_S": BROKEN_VALUE})
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 5
+    payload = json.loads(result.stdout)
+    assert payload["error"] == "invalid_configuration"
+    assert "QDRANT_TIMEOUT_S" in payload["invalid_fields"]
+    # Значение невалидного поля не печатается (input_value из ValidationError).
+    assert BROKEN_VALUE not in output
+    assert "Traceback" not in output
+    assert result.stderr == ""
+
+
+def test_invalid_env_human_output_is_one_line() -> None:
+    result = _run_cli(env={"QDRANT_TIMEOUT_S": BROKEN_VALUE})
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 5
+    assert result.stdout.strip() == "error=invalid_configuration field=QDRANT_TIMEOUT_S"
+    assert BROKEN_VALUE not in output
+    assert "Traceback" not in output
+
+
+def test_invalid_env_quiet_prints_nothing() -> None:
+    result = _run_cli("--quiet", env={"QDRANT_TIMEOUT_S": BROKEN_VALUE})
+
+    assert result.returncode == 5
+    assert result.stdout == ""
+    assert result.stderr == ""
+
+
+def test_invalid_env_choice_field_named_without_value() -> None:
+    """ENUM-поле тоже называется, но его значение не печатается."""
+    result = _run_cli("--json", env={"QDRANT_MODE": "bogus-" + BROKEN_VALUE})
+    payload = json.loads(result.stdout)
+
+    assert result.returncode == 5
+    assert "QDRANT_MODE" in payload["invalid_fields"]
+    assert BROKEN_VALUE not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_valid_env_still_works_in_subprocess(stub: _Stub, as_json: bool) -> None:
+    """Ленивый Settings не ломает обычный путь: ENV читается как раньше."""
+    result = _run_cli(
+        *(["--json"] if as_json else []),
+        env={
+            "QDRANT_URL": stub.url,
+            "QDRANT_COLLECTION": COLLECTION,
+            "QDRANT_TIMEOUT_S": "2",
+            "QDRANT_MODE": "server",
+            "QDRANT_API_KEY": "",
+        },
+    )
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 0, output
+    assert "Traceback" not in output
+    if as_json:
+        assert json.loads(result.stdout)["status"] == "ok"
+    else:
+        assert "status: ok" in result.stdout
+
+
+# --------------------------------------------------------------------------- #
+# 14. L-05 in-process: ленивый Settings и разбор ValidationError
+# --------------------------------------------------------------------------- #
+class _FakeValidationError(ValueError):
+    """Минимальная замена ``pydantic.ValidationError`` (с ``input_value``)."""
+
+    def __init__(self, errors: Any) -> None:
+        super().__init__("invalid configuration")
+        self._errors = errors
+
+    def errors(self) -> Any:
+        return self._errors
+
+
+def _patch_settings(monkeypatch, exc: BaseException) -> None:
+    """``core.config.Settings`` уже создан на импорте — подменяем класс."""
+    import rag_parser.core.config as config_module
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        raise exc
+
+    monkeypatch.setattr(config_module, "Settings", boom)
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_config_error_is_single_line_in_process(
+    monkeypatch, capsys, as_json: bool
+) -> None:
+    _patch_settings(
+        monkeypatch,
+        _FakeValidationError([{"loc": ("QDRANT_TIMEOUT_S",), "input": "abc"}]),
+    )
+
+    code = hc.main(["--json"] if as_json else [])
+    captured = capsys.readouterr()
+
+    assert code == 5
+    assert captured.err == ""
+    assert "Traceback" not in captured.out + captured.err
+    if as_json:
+        payload = json.loads(captured.out)
+        assert payload == {
+            "status": "bad_response",
+            "error": "invalid_configuration",
+            "invalid_fields": ["QDRANT_TIMEOUT_S"],
+        }
+    else:
+        assert captured.out.strip() == (
+            "error=invalid_configuration field=QDRANT_TIMEOUT_S"
+        )
+
+
+def test_config_error_quiet_in_process(monkeypatch, capsys) -> None:
+    _patch_settings(monkeypatch, _FakeValidationError([{"loc": ("QDRANT_URL",)}]))
+
+    code = hc.main(["--quiet"])
+    captured = capsys.readouterr()
+
+    assert code == 5
+    assert captured.out == ""
+    assert captured.err == ""
+
+
+def test_config_error_without_field_names(monkeypatch, capsys) -> None:
+    """Исключение без ``errors()`` → строка без ``field=``, но с токеном."""
+    _patch_settings(monkeypatch, RuntimeError("boom"))
+
+    code = hc.main([])
+    out = capsys.readouterr().out
+
+    assert code == 5
+    assert out.strip() == "error=invalid_configuration"
+
+
+@pytest.mark.parametrize(
+    ("errors", "expected"),
+    [
+        ([{"loc": ("A",)}, {"loc": ("A",)}, {"loc": ("B", "C")}], ("A", "B.C")),
+        ([{"loc": "A"}], ()),
+        ([{"no_loc": 1}], ()),
+        ("not-a-sequence", ()),
+        (None, ()),
+    ],
+)
+def test_config_error_fields_parsing(errors: Any, expected: tuple) -> None:
+    """Имена полей: без дублей, без значений, без падения на кривой форме."""
+    assert hc._config_error_fields(_FakeValidationError(errors)) == expected
+
+
+def test_config_error_fields_without_errors_method() -> None:
+    assert hc._config_error_fields(ValueError("no errors()")) == ()
+
+
+# --------------------------------------------------------------------------- #
+# 15. Глубже по allowlist схем и healthz_reachable
+# --------------------------------------------------------------------------- #
+def test_get_rejects_non_http_scheme_directly() -> None:
+    """``_get`` сам не открывает соединение для не-HTTP схем (обоснование B310)."""
+    with pytest.raises(ValueError):
+        hc._get("ftp://127.0.0.1:1/healthz", {}, 0.5)
+
+
+def test_healthz_reachable_false_for_url_without_host() -> None:
+    assert hc.healthz_reachable(_settings("http://")) is False
 
 
 # --------------------------------------------------------------------------- #
