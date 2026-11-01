@@ -87,6 +87,11 @@ class Qwen3EmbeddingProvider(EmbeddingProvider):
         self._device: Optional[str] = None
         self._dtype: Optional[str] = None
         self._dimension: Optional[int] = None
+        # M-01: ENV-revision виден в info() ещё до загрузки весов; после
+        # загрузки без ENV подставляется фактический commit hash из config.
+        self._revision: Optional[str] = (
+            str(self._settings.EMBEDDING_REVISION).strip() or None
+        )
         # Явно несовместимая пара device/dtype ловится на старте, до загрузки
         # весов: иначе ошибка всплыла бы только на первом запросе.
         if (
@@ -137,7 +142,7 @@ class Qwen3EmbeddingProvider(EmbeddingProvider):
             role=_DENSE_ROLE,
             provider=_DENSE_PROVIDER,
             model_name=self.model_name,
-            revision=None,
+            revision=self._revision,
             dimension=self.dimension,
             device=self._device or str(self._settings.EMBEDDING_DEVICE),
             dtype=self._dtype or str(self._settings.EMBEDDING_DTYPE),
@@ -180,18 +185,22 @@ class Qwen3EmbeddingProvider(EmbeddingProvider):
             dtype_name = _resolve_dtype(self._settings, device)
             torch_dtype = getattr(torch, dtype_name)
             token = self._settings.HF_TOKEN.get_secret_value() or None
+            # M-01 / bandit B615: revision обязателен (None = ветка по умолчанию).
+            revision = str(self._settings.EMBEDDING_REVISION).strip() or None
 
             try:
                 tokenizer = AutoTokenizer.from_pretrained(
                     model_name,
                     padding_side="left",
                     token=token,
+                    revision=revision,
                 )
                 model = AutoModel.from_pretrained(
                     model_name,
                     dtype=torch_dtype,
                     attn_implementation="sdpa",
                     token=token,
+                    revision=revision,
                 )
                 model = model.eval().to(device)
             except Exception as exc:
@@ -208,15 +217,20 @@ class Qwen3EmbeddingProvider(EmbeddingProvider):
                 model_config.use_cache = False
 
             dimension = getattr(model_config, "hidden_size", None)
+            commit_hash = getattr(model_config, "_commit_hash", None)
             self._dimension = int(dimension or self._settings.EMBEDDING_DIM)
             self._device = device
             self._dtype = dtype_name
+            # При явном ENV revision остаётся им; иначе фиксируем фактический
+            # commit hash из загруженного config (M-01: поле не «мёртвое»).
+            self._revision = revision or (str(commit_hash) if commit_hash else None)
             self._tokenizer = tokenizer
             # Присваиваем последним: именно это поле сигнализирует loaded=True.
             self._model = model
             logger.info(
-                "dense model loaded: %s on %s (%s), dim=%d",
+                "dense model loaded: %s@%s on %s (%s), dim=%d",
                 model_name,
+                self._revision or "default",
                 device,
                 dtype_name,
                 self._dimension,

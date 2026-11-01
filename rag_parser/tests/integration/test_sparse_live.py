@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 MODEL_NAME = "opensearch-project/opensearch-neural-sparse-encoding-multilingual-v1"
@@ -20,21 +22,30 @@ pytestmark = pytest.mark.integration
 
 
 def _weights_available() -> bool:
+    """M-01: ``.bin`` доступен только за явным флагом ``ALLOW_PICKLE_WEIGHTS=1``.
+
+    ``transformers`` для ``pytorch_model.bin`` идёт через ``torch.load``, то
+    есть по pickle-пути десериализации. Предпочтительный формат —
+    ``model.safetensors``; pickle-веса считаются «доступными» только по
+    явному opt-in, чтобы интеграционный прогон не подхватывал их молча.
+    """
     try:
         from huggingface_hub import try_to_load_from_cache
     except Exception:  # pragma: no cover - huggingface_hub ставится с transformers
         return False
     if not isinstance(try_to_load_from_cache(MODEL_NAME, "config.json"), str):
         return False
-    for filename in ("model.safetensors", "pytorch_model.bin"):
-        if isinstance(try_to_load_from_cache(MODEL_NAME, filename), str):
-            return True
+    if isinstance(try_to_load_from_cache(MODEL_NAME, "model.safetensors"), str):
+        return True
+    if os.environ.get("ALLOW_PICKLE_WEIGHTS") == "1":
+        return isinstance(try_to_load_from_cache(MODEL_NAME, "pytorch_model.bin"), str)
     return False
 
 
 if not _weights_available():
     pytest.skip(
-        f"weights for {MODEL_NAME} are not cached locally",
+        f"weights for {MODEL_NAME} are not cached locally "
+        "(safetensors required; set ALLOW_PICKLE_WEIGHTS=1 to allow .bin)",
         allow_module_level=True,
     )
 

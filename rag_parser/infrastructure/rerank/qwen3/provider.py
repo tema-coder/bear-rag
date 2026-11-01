@@ -315,6 +315,10 @@ class Qwen3Reranker(Reranker):
         self._dtype: Optional[str] = None
         self._no_id: Optional[int] = None
         self._yes_id: Optional[int] = None
+        # M-01: ENV-revision виден в info() ещё до загрузки весов.
+        self._revision: Optional[str] = (
+            str(self._settings.RERANKER_REVISION).strip() or None
+        )
 
     @property
     def model_name(self) -> str:
@@ -354,7 +358,7 @@ class Qwen3Reranker(Reranker):
             role=_ROLE,
             provider=_PROVIDER,
             model_name=self.model_name,
-            revision=None,
+            revision=self._revision,
             dimension=None,
             device=self._device or "auto",
             dtype=self._dtype or "auto",
@@ -397,18 +401,22 @@ class Qwen3Reranker(Reranker):
             dtype_name = "float16" if device == "cuda" else "float32"
             torch_dtype = getattr(torch, dtype_name)
             token = self._settings.HF_TOKEN.get_secret_value() or None
+            # M-01 / bandit B615: revision обязателен (None = ветка по умолчанию).
+            revision = str(self._settings.RERANKER_REVISION).strip() or None
 
             try:
                 tokenizer = AutoTokenizer.from_pretrained(
                     model_name,
                     padding_side="left",
                     token=token,
+                    revision=revision,
                 )
                 model = AutoModelForCausalLM.from_pretrained(
                     model_name,
                     dtype=torch_dtype,
                     attn_implementation="sdpa",
                     token=token,
+                    revision=revision,
                 )
                 model = model.eval().to(device)
             except Exception as exc:
@@ -424,16 +432,20 @@ class Qwen3Reranker(Reranker):
                 # Модель не генерирует: KV-cache только ест память.
                 model_config.use_cache = False
 
+            commit_hash = getattr(model_config, "_commit_hash", None)
             self._tokenizer = tokenizer
             self._device = device
             self._dtype = dtype_name
             self._no_id = no_id
             self._yes_id = yes_id
+            # M-01: явный ENV-revision приоритетнее; иначе — commit hash.
+            self._revision = revision or (str(commit_hash) if commit_hash else None)
             # Присваиваем последним: именно это поле сигнализирует loaded=True.
             self._model = model
             logger.info(
-                "reranker loaded: %s on %s (%s), no_id=%d, yes_id=%d",
+                "reranker loaded: %s@%s on %s (%s), no_id=%d, yes_id=%d",
                 model_name,
+                self._revision or "default",
                 device,
                 dtype_name,
                 no_id,

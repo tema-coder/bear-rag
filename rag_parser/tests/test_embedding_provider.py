@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -251,6 +252,90 @@ def test_info_loaded_reflects_real_state(monkeypatch) -> None:
     assert provider.info().loaded is False
     provider.embed("текст")
     assert provider.info().loaded is True
+
+
+# --------------------------------------------------------------------------- #
+# M-01: revision-пин HF-загрузки
+# --------------------------------------------------------------------------- #
+
+
+def _install_fake_hub(monkeypatch, captured: dict, commit_hash=None) -> None:
+    """Подменяет ``torch``/``transformers``: запоминает kwargs загрузки."""
+
+    class _Config:
+        hidden_size = 8
+        use_cache = True
+        _commit_hash = commit_hash
+
+    class _Model:
+        config = _Config()
+
+        @classmethod
+        def from_pretrained(cls, model_name, **kwargs):  # noqa: ANN001, ANN003
+            captured["model"] = {"model_name": model_name, **kwargs}
+            return cls()
+
+        def eval(self):  # noqa: ANN201
+            return self
+
+        def to(self, device):  # noqa: ANN001, ANN201
+            return self
+
+    class _Tokenizer:
+        @staticmethod
+        def from_pretrained(model_name, **kwargs):  # noqa: ANN001, ANN003
+            captured["tokenizer"] = {"model_name": model_name, **kwargs}
+            return object()
+
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+        float32="float32",
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        types.SimpleNamespace(AutoModel=_Model, AutoTokenizer=_Tokenizer),
+    )
+
+
+def test_dense_info_revision_from_env_without_weights() -> None:
+    provider = Qwen3EmbeddingProvider(
+        Settings(_env_file=None, EMBEDDING_REVISION="sha-dense")
+    )
+
+    info = provider.info()
+
+    assert info.revision == "sha-dense"
+    assert info.loaded is False
+
+
+def test_dense_load_passes_revision_to_hub(monkeypatch) -> None:
+    captured: dict = {}
+    _install_fake_hub(monkeypatch, captured)
+    provider = Qwen3EmbeddingProvider(
+        Settings(_env_file=None, EMBEDDING_REVISION="sha-dense")
+    )
+
+    provider._load()
+
+    assert captured["tokenizer"]["revision"] == "sha-dense"
+    assert captured["model"]["revision"] == "sha-dense"
+    assert provider.info().revision == "sha-dense"
+
+
+def test_dense_commit_hash_reported_when_env_is_empty(monkeypatch) -> None:
+    captured: dict = {}
+    _install_fake_hub(monkeypatch, captured, commit_hash="commit-abc")
+    provider = Qwen3EmbeddingProvider(
+        Settings(_env_file=None, EMBEDDING_REVISION="")
+    )
+
+    provider._load()
+
+    # Пустой ENV → revision=None в вызове HF, но info() фиксирует факт.
+    assert captured["model"]["revision"] is None
+    assert provider.info().revision == "commit-abc"
 
 
 def test_embed_uses_no_instruction_prefix(monkeypatch) -> None:

@@ -26,6 +26,11 @@
 # sentence-transformers 6.1; колесо torch 2.14.1+cpu numpy вообще не пинит.
 # В venv фактически numpy 1.26.4 + chonkie 1.7.0 (установлен без deps) —
 # это известный дрейф, см. specs/iterations.md (B4, хвост 5).
+# Воспроизводимость обеспечивает deploy/scripts/setup-embeddings.sh:
+#   install      — pip -r requirements-embeddings.txt -c constraints.txt,
+#                  затем пин numpy==1.26.4 и `chonkie --no-deps`;
+#   --check-only — smoke без установки; падает при numpy != 1.26.4
+#                  («дрейф окружения»). CI-джоба заменена этим скриптом (M-03).
 numpy<3
 
 # --- ML-стек ---

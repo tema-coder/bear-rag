@@ -253,6 +253,92 @@ def test_missing_heavy_dependency_becomes_model_unavailable(monkeypatch) -> None
     assert settings.RERANKER_MODEL_NAME in str(excinfo.value)
 
 
+# --------------------------------------------------------------------------- #
+# M-01: revision-пин HF-загрузки
+# --------------------------------------------------------------------------- #
+
+
+def _install_fake_hub(monkeypatch, captured: dict, commit_hash=None) -> None:
+    """Подменяет ``torch``/``transformers``: запоминает kwargs загрузки."""
+
+    class _Config:
+        use_cache = True
+        _commit_hash = commit_hash
+
+    class _Model:
+        config = _Config()
+
+        @classmethod
+        def from_pretrained(cls, model_name, **kwargs):  # noqa: ANN001, ANN003
+            captured["model"] = {"model_name": model_name, **kwargs}
+            return cls()
+
+        def eval(self):  # noqa: ANN201
+            return self
+
+        def to(self, device):  # noqa: ANN001, ANN201
+            return self
+
+    class _Tokenizer:
+        unk_token_id = 0
+        pad_token_id = 0
+
+        @staticmethod
+        def from_pretrained(model_name, **kwargs):  # noqa: ANN001, ANN003
+            captured["tokenizer"] = {"model_name": model_name, **kwargs}
+            return _Tokenizer()
+
+        def convert_tokens_to_ids(self, token):  # noqa: ANN001, ANN201
+            return {"no": 2152, "yes": 9693}[token]
+
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+        float32="float32",
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        types.SimpleNamespace(AutoModelForCausalLM=_Model, AutoTokenizer=_Tokenizer),
+    )
+
+
+def test_reranker_info_revision_from_env_without_weights() -> None:
+    reranker = Qwen3Reranker(
+        Settings(_env_file=None, RERANKER_REVISION="sha-rerank")
+    )
+
+    info = reranker.info()
+
+    assert info.revision == "sha-rerank"
+    assert info.loaded is False
+
+
+def test_reranker_load_passes_revision_to_hub(monkeypatch) -> None:
+    captured: dict = {}
+    _install_fake_hub(monkeypatch, captured)
+    reranker = Qwen3Reranker(
+        Settings(_env_file=None, RERANKER_REVISION="sha-rerank")
+    )
+
+    reranker._load()
+
+    assert captured["tokenizer"]["revision"] == "sha-rerank"
+    assert captured["model"]["revision"] == "sha-rerank"
+    assert reranker.info().revision == "sha-rerank"
+
+
+def test_reranker_commit_hash_reported_when_env_is_empty(monkeypatch) -> None:
+    captured: dict = {}
+    _install_fake_hub(monkeypatch, captured, commit_hash="commit-rr")
+    reranker = Qwen3Reranker(Settings(_env_file=None, RERANKER_REVISION=""))
+
+    reranker._load()
+
+    assert captured["model"]["revision"] is None
+    assert reranker.info().revision == "commit-rr"
+
+
 def test_score_batch_uses_softmax_over_no_and_yes() -> None:
     """Скор = P(yes) из пары логитов последней позиции; порядок сохранён."""
     torch = pytest.importorskip("torch")

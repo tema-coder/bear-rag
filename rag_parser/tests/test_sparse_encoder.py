@@ -54,6 +54,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SPARSE_ENV_KEYS = (
     "SPARSE_PROVIDER",
     "SPARSE_MODEL_NAME",
+    "SPARSE_REVISION",
     "SPARSE_MAX_TOKENS",
     "SPARSE_TOP_TERMS",
     "SPARSE_BATCH_SIZE",
@@ -247,6 +248,21 @@ class TestLexicalSparseEncoder:
         assert len(vector.indices) == 2
         assert_sparse_invariants(vector, 2)
 
+    def test_bomb_query_stays_bounded(self, make_settings):
+        """M-02: ~2 МБ ``"a " * 10**6`` не раздувают вектор.
+
+        ``lexical`` усекает BPE-id до ``SPARSE_MAX_TOKENS`` до подсчёта
+        частот, поэтому размер вектора ограничен ``SPARSE_TOP_TERMS``
+        независимо от длины входа.
+        """
+        settings = make_settings(SPARSE_TOP_TERMS=32, SPARSE_MAX_TOKENS=512)
+        encoder = LexicalSparseEncoder(settings)
+
+        vector = encoder.encode("a " * 10**6)
+
+        assert len(vector.indices) <= 32
+        assert_sparse_invariants(vector, 32)
+
     def test_info_reports_sparse_lexical_loaded(self, make_settings):
         info = LexicalSparseEncoder(make_settings()).info()
         assert info.role == "sparse"
@@ -274,8 +290,8 @@ class _FakeEncoding(dict):
 class _FakeTokenizer:
     all_special_ids = [_PAD]
 
-    def __call__(self, text, add_special_tokens=True):  # noqa: ANN001
-        del add_special_tokens
+    def __call__(self, text, add_special_tokens=True, **kwargs):  # noqa: ANN001
+        del add_special_tokens, kwargs
         # Три токена запроса: 5, 5, 3 (дубль должен схлопнуться в словаре).
         assert isinstance(text, str)
         return {"input_ids": [5, 5, 3]}
@@ -490,7 +506,10 @@ class TestNeuralSparseLoading:
         idf_path.write_text('{"tok1": 1.5, "tok2": "2"}', encoding="utf-8")
         calls = []
 
-        def _fake_download(model_name, filename, token=None):  # noqa: ANN001
+        def _fake_download(  # noqa: ANN001
+            model_name, filename, token=None, revision=None
+        ):
+            del token, revision
             calls.append((model_name, filename))
             return str(idf_path)
 
@@ -516,6 +535,27 @@ class TestNeuralSparseLoading:
             encoder._load_idf()
 
 
+class _RecordingTokenizer:
+    """Токенайзер-«бомба»: много id, но честно уважает truncation/max_length."""
+
+    all_special_ids = [_PAD]
+
+    def __init__(self, total_ids: int = 9000) -> None:
+        self._total_ids = total_ids
+        self.calls: list = []
+        self.converted: list = []
+
+    def __call__(self, text, **kwargs):  # noqa: ANN001
+        self.calls.append({"text_len": len(text), **kwargs})
+        limit = kwargs.get("max_length") if kwargs.get("truncation") else None
+        total = min(self._total_ids, int(limit)) if limit else self._total_ids
+        return {"input_ids": list(range(1, total + 1))}
+
+    def convert_ids_to_tokens(self, token_id):  # noqa: ANN001
+        self.converted.append(token_id)
+        return f"tok{token_id}"
+
+
 class TestNeuralSparseQueryPath:
     """Официальный query-энкодер: статический idf.json, без forward."""
 
@@ -530,9 +570,110 @@ class TestNeuralSparseQueryPath:
         assert vector.indices == (5,)
         assert vector.values == (2.0,)
 
+    def test_query_is_truncated_to_sparse_max_tokens(self, make_settings):
+        """M-02: ~2 МБ запроса токенизируются ровно с бюджетом ``_tokenize``."""
+        settings = make_settings(SPARSE_MAX_TOKENS=128, SPARSE_TOP_TERMS=256)
+        encoder = NeuralSparseEncoder(settings, provider="neural_sparse")
+        tokenizer = _RecordingTokenizer()
+        encoder._tokenizer = tokenizer
+        encoder._idf = {f"tok{index}": 1.0 for index in range(1, 129)}
+
+        vector = encoder.encode_query("a " * 10**6)
+
+        assert len(tokenizer.calls) == 1
+        call = tokenizer.calls[0]
+        assert call["text_len"] > 1_000_000
+        assert call["add_special_tokens"] is False
+        assert call["truncation"] is True
+        assert call["max_length"] == 128
+        assert call["return_token_type_ids"] is False
+        # Python-цикл по id ограничен бюджетом, а не длиной запроса.
+        assert len(tokenizer.converted) <= 128
+        assert len(vector.indices) <= 256
+
+    def test_query_slice_bounds_non_truncating_tokenizer(self, make_settings):
+        """Defense-in-depth: токенайзер, игнорирующий kwargs, не раздувает цикл."""
+        settings = make_settings(SPARSE_MAX_TOKENS=64, SPARSE_TOP_TERMS=16)
+        encoder = NeuralSparseEncoder(settings, provider="neural_sparse")
+
+        class _IgnoringTokenizer(_RecordingTokenizer):
+            def __call__(self, text, **kwargs):  # noqa: ANN001, ARG002
+                return {"input_ids": list(range(1, 10_001))}
+
+        tokenizer = _IgnoringTokenizer()
+        encoder._tokenizer = tokenizer
+        encoder._idf = {f"tok{index}": 1.0 for index in range(1, 10_001)}
+
+        vector = encoder.encode_query("a " * 10**6)
+
+        assert len(tokenizer.converted) <= 64
+        assert len(vector.indices) <= 16
+
     def test_splade_query_falls_back_to_forward(self, fake_neural):
         encoder = fake_neural("splade")
         assert encoder.encode_query("запрос") == encoder.encode("запрос")
+
+
+class TestSparseRevision:
+    """M-01: ``SPARSE_REVISION`` доходит до info() и до загрузчиков."""
+
+    def test_info_revision_from_env_without_weights(self, make_settings):
+        encoder = NeuralSparseEncoder(
+            make_settings(SPARSE_REVISION="sha-0123456789abcdef"),
+            provider="neural_sparse",
+        )
+        info = encoder.info()
+        assert info.revision == "sha-0123456789abcdef"
+        assert info.loaded is False
+
+    def test_info_revision_is_none_by_default(self, make_settings):
+        info = NeuralSparseEncoder(make_settings(), provider="neural_sparse").info()
+        assert info.revision is None
+
+    def test_tokenizer_load_passes_revision(self, make_settings, monkeypatch):
+        from rag_parser.infrastructure.sparse import neural_sparse
+
+        captured = {}
+
+        class _Tokenizer:
+            @staticmethod
+            def from_pretrained(model_name, **kwargs):  # noqa: ANN001, ANN003
+                captured["model_name"] = model_name
+                captured.update(kwargs)
+                return object()
+
+        monkeypatch.setattr(
+            neural_sparse, "_import_transformers", lambda name, source: _Tokenizer
+        )
+        encoder = NeuralSparseEncoder(
+            make_settings(SPARSE_REVISION="deadbeef"), provider="neural_sparse"
+        )
+
+        encoder._ensure_tokenizer()
+
+        assert captured["revision"] == "deadbeef"
+
+    def test_idf_download_uses_revision(self, make_settings, tmp_path, monkeypatch):
+        import huggingface_hub
+
+        idf_path = tmp_path / "idf.json"
+        idf_path.write_text('{"tok1": 1.5}', encoding="utf-8")
+        revisions: list = []
+
+        def _fake_download(  # noqa: ANN001
+            model_name, filename, token=None, revision=None
+        ):
+            del model_name, filename, token
+            revisions.append(revision)
+            return str(idf_path)
+
+        monkeypatch.setattr(huggingface_hub, "hf_hub_download", _fake_download)
+        encoder = NeuralSparseEncoder(
+            make_settings(SPARSE_REVISION="cafebabe"), provider="neural_sparse"
+        )
+
+        assert encoder._load_idf() == {"tok1": 1.5}
+        assert revisions == ["cafebabe"]
 
 
 # --------------------------------------------------------------------------- #

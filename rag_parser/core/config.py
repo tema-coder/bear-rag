@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 from typing import List
 
@@ -23,6 +24,33 @@ SPARSE_BATCH_SIZE_MAX = 32
 DEFAULT_SPARSE_MODEL_NAME = (
     "opensearch-project/opensearch-neural-sparse-encoding-multilingual-v1"
 )
+
+# M-01: HF-revision — commit SHA или тег. Пустая строка = ветка по умолчанию
+# (dev/офлайн-режим); непустое значение фиксирует мутабельную ссылку HF Hub.
+HF_REVISION_MAX_LEN = 200
+HF_REVISION_PATTERN = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+
+def _check_hf_revision(value: str) -> str:
+    """Нормализует revision: ``strip``, запрет пробелов/``..``/лишних символов."""
+    revision = value.strip()
+    if not revision:
+        return ""
+    if len(revision) > HF_REVISION_MAX_LEN:
+        raise ValueError(
+            f"revision must be at most {HF_REVISION_MAX_LEN} characters; "
+            f"got {len(revision)}"
+        )
+    # ``..`` формально проходит по классу символов, но это path traversal и не
+    # является ни SHA, ни тегом — отвергаем явно (AC-2).
+    if ".." in revision:
+        raise ValueError(f"revision must not contain '..'; got {revision!r}")
+    if not HF_REVISION_PATTERN.fullmatch(revision):
+        raise ValueError(
+            "revision may contain only [A-Za-z0-9._/-] (no whitespace); "
+            f"got {revision!r}"
+        )
+    return revision
 
 
 def _check_choice(value: str, choices: tuple, field_name: str) -> str:
@@ -98,6 +126,8 @@ class Settings(BaseSettings):
     # Только примитивы: Settings импортируется без torch/transformers.
     EMBEDDING_PROVIDER: str = "qwen3"  # qwen3 | stub
     EMBEDDING_MODEL_NAME: str = "Qwen/Qwen3-Embedding-0.6B"
+    # M-01: commit SHA/тег HF-репозитория; пусто — ветка по умолчанию.
+    EMBEDDING_REVISION: str = ""
     # Размерность; смена требует пересоздания коллекции Qdrant.
     EMBEDDING_DIM: int = 1024
     EMBEDDING_DEVICE: str = "auto"  # auto | cpu | cuda
@@ -112,6 +142,8 @@ class Settings(BaseSettings):
     # остаётся опцией сравнения и НЕ является дефолтом (решение B5).
     SPARSE_PROVIDER: str = "neural_sparse"
     SPARSE_MODEL_NAME: str = DEFAULT_SPARSE_MODEL_NAME
+    # M-01: revision используется и для весов, и для ``idf.json``.
+    SPARSE_REVISION: str = ""
     SPARSE_MAX_TOKENS: int = 512
     SPARSE_TOP_TERMS: int = 256
     # research-03 §3.1: 8 — уже ~1.7 ГБ только на logits; потолок 32 → OOM.
@@ -120,6 +152,8 @@ class Settings(BaseSettings):
     # --- Реранкер (A.6) ---------------------------------------------------
     RERANKER_PROVIDER: str = "qwen3"  # qwen3 | stub
     RERANKER_MODEL_NAME: str = "Qwen/Qwen3-Reranker-0.6B"
+    # M-01: commit SHA/тег HF-репозитория; пусто — ветка по умолчанию.
+    RERANKER_REVISION: str = ""
     RERANKER_MAX_TOKENS: int = 2048
     RERANK_CANDIDATES: int = 50
 
@@ -180,6 +214,13 @@ class Settings(BaseSettings):
         if value <= 0:
             raise ValueError("value must be greater than 0")
         return value
+
+    @field_validator("EMBEDDING_REVISION", "SPARSE_REVISION", "RERANKER_REVISION")
+    @classmethod
+    def _check_model_revision(cls, value: str) -> str:
+        # Невалидный revision — ошибка старта, а не «тихо ветка по умолчанию»:
+        # иначе пин не работает, но выглядит заданным (M-01).
+        return _check_hf_revision(value)
 
     @field_validator("EMBEDDING_DEVICE")
     @classmethod

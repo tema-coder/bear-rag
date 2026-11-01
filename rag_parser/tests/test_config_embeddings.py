@@ -31,6 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 A6_ENV_KEYS = (
     "EMBEDDING_PROVIDER",
     "EMBEDDING_MODEL_NAME",
+    "EMBEDDING_REVISION",
     "EMBEDDING_DIM",
     "EMBEDDING_DEVICE",
     "EMBEDDING_DTYPE",
@@ -39,11 +40,13 @@ A6_ENV_KEYS = (
     "EMBEDDING_QUERY_INSTRUCTION",
     "SPARSE_PROVIDER",
     "SPARSE_MODEL_NAME",
+    "SPARSE_REVISION",
     "SPARSE_MAX_TOKENS",
     "SPARSE_TOP_TERMS",
     "SPARSE_BATCH_SIZE",
     "RERANKER_PROVIDER",
     "RERANKER_MODEL_NAME",
+    "RERANKER_REVISION",
     "RERANKER_MAX_TOKENS",
     "RERANK_CANDIDATES",
     "SEARCH_PREFETCH_LIMIT",
@@ -84,6 +87,7 @@ DEFAULTS = [
     # Dense
     ("EMBEDDING_PROVIDER", "qwen3"),
     ("EMBEDDING_MODEL_NAME", "Qwen/Qwen3-Embedding-0.6B"),
+    ("EMBEDDING_REVISION", ""),
     ("EMBEDDING_DIM", 1024),
     ("EMBEDDING_DEVICE", "auto"),
     ("EMBEDDING_DTYPE", "auto"),
@@ -96,12 +100,14 @@ DEFAULTS = [
         "SPARSE_MODEL_NAME",
         "opensearch-project/opensearch-neural-sparse-encoding-multilingual-v1",
     ),
+    ("SPARSE_REVISION", ""),
     ("SPARSE_MAX_TOKENS", 512),
     ("SPARSE_TOP_TERMS", 256),
     ("SPARSE_BATCH_SIZE", 8),
     # Rerank
     ("RERANKER_PROVIDER", "qwen3"),
     ("RERANKER_MODEL_NAME", "Qwen/Qwen3-Reranker-0.6B"),
+    ("RERANKER_REVISION", ""),
     ("RERANKER_MAX_TOKENS", 2048),
     ("RERANK_CANDIDATES", 50),
     # Search
@@ -241,6 +247,57 @@ def test_sparse_batch_size_upper_bound(make_settings):
     assert make_settings(SPARSE_BATCH_SIZE=32).SPARSE_BATCH_SIZE == 32
     with pytest.raises(ValidationError):
         make_settings(SPARSE_BATCH_SIZE=33)
+
+
+# --------------------------------------------------------------------------- #
+# M-01: revision-пины HF-загрузок
+# --------------------------------------------------------------------------- #
+
+REVISION_FIELDS = ("EMBEDDING_REVISION", "SPARSE_REVISION", "RERANKER_REVISION")
+
+
+@pytest.mark.parametrize("field", REVISION_FIELDS)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "main",
+        "v1.0.0",
+        "0123456789abcdef0123456789abcdef01234567",
+        "refs/pr/1",
+        "release/2026_11",
+    ],
+)
+def test_valid_revision_accepted(make_settings, field, value):
+    assert getattr(make_settings(**{field: value}), field) == value
+
+
+@pytest.mark.parametrize("field", REVISION_FIELDS)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "main branch",  # пробел внутри
+        "ma;in",  # разделитель команд/инъекция
+        "..",  # path traversal
+        "../main",
+        "a..b",
+        "rev\t1",
+        "x" * 201,  # длиннее 200
+    ],
+)
+def test_invalid_revision_rejected(make_settings, field, value):
+    with pytest.raises(ValidationError):
+        make_settings(**{field: value})
+
+
+@pytest.mark.parametrize("field", REVISION_FIELDS)
+def test_revision_is_stripped(make_settings, field):
+    assert getattr(make_settings(**{field: "  sha-42  "}), field) == "sha-42"
+
+
+def test_revision_reads_from_env(monkeypatch, make_settings):
+    make_settings()
+    monkeypatch.setenv("EMBEDDING_REVISION", "  abc123  ")
+    assert Settings(_env_file=None).EMBEDDING_REVISION == "abc123"
 
 
 # --------------------------------------------------------------------------- #

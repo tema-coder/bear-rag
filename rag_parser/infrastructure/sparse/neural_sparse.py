@@ -108,6 +108,10 @@ class NeuralSparseEncoder(SparseEncoder):
         self._tokenizer: Any = None
         self._model: Any = None
         self._idf: Optional[Dict[str, float]] = None
+        # M-01: ENV-revision виден в info() ещё до загрузки весов.
+        self._revision: Optional[str] = (
+            str(self._settings.SPARSE_REVISION).strip() or None
+        )
 
     # ------------------------------------------------------------------ #
     # Контракт SparseEncoder
@@ -171,8 +175,19 @@ class NeuralSparseEncoder(SparseEncoder):
                 model_name=self.model_name,
             )
         idf = self._load_idf()
+        # M-02: тот же токен-бюджет, что и в ``_tokenize``. Без truncation
+        # запрос произвольной длины исполнялся бы целиком (CPU-DoS).
+        max_tokens = int(self._settings.SPARSE_MAX_TOKENS)
+        encoded = tokenizer(
+            text,
+            add_special_tokens=False,
+            truncation=True,
+            max_length=max_tokens,
+            return_token_type_ids=False,
+        )
         # add_special_tokens=False: special-токенов в idf.json нет.
-        token_ids = list(tokenizer(text, add_special_tokens=False)["input_ids"])
+        # Срез — defense-in-depth на случай токенайзера, игнорирующего kwargs.
+        token_ids = list(encoded["input_ids"])[:max_tokens]
         scores: Dict[int, float] = {}
         for raw_id in token_ids:
             token_id = int(raw_id)
@@ -189,7 +204,7 @@ class NeuralSparseEncoder(SparseEncoder):
             role=_SPARSE_ROLE,
             provider=self._provider,
             model_name=self.model_name,
-            revision=None,
+            revision=self._revision,
             # Sparse-вектор не имеет плотной размерности: индексы — id словаря.
             dimension=None,
             device=_SPARSE_DEVICE,
@@ -212,8 +227,14 @@ class NeuralSparseEncoder(SparseEncoder):
             model_name = self.model_name
             tokenizer_cls = _import_transformers("AutoTokenizer", model_name)
             token = self._settings.HF_TOKEN.get_secret_value() or None
+            # M-01 / bandit B615: revision обязателен (None = ветка по умолчанию).
+            revision = str(self._settings.SPARSE_REVISION).strip() or None
             try:
-                tokenizer = tokenizer_cls.from_pretrained(model_name, token=token)
+                tokenizer = tokenizer_cls.from_pretrained(
+                    model_name,
+                    token=token,
+                    revision=revision,
+                )
             except Exception as exc:
                 raise ModelUnavailableError(
                     f"failed to load sparse tokenizer {model_name}: {exc}",
@@ -234,9 +255,10 @@ class NeuralSparseEncoder(SparseEncoder):
             torch = _import_torch(model_name)
             masked_lm_cls = _import_transformers("AutoModelForMaskedLM", model_name)
             token = self._settings.HF_TOKEN.get_secret_value() or None
+            revision = str(self._settings.SPARSE_REVISION).strip() or None
             try:
                 model = self._from_pretrained(
-                    masked_lm_cls, model_name, torch, token
+                    masked_lm_cls, model_name, torch, token, revision
                 )
                 model = model.eval().to(_SPARSE_DEVICE)
             except Exception as exc:
@@ -246,25 +268,39 @@ class NeuralSparseEncoder(SparseEncoder):
                     role=_SPARSE_ROLE,
                     model_name=model_name,
                 ) from exc
+            model_config = getattr(model, "config", None)
+            commit_hash = getattr(model_config, "_commit_hash", None)
+            # M-01: явный ENV-revision приоритетнее; иначе — commit hash.
+            self._revision = revision or (str(commit_hash) if commit_hash else None)
             # Присваиваем последним: именно это поле сигнализирует loaded=True.
             self._model = model
             logger.info(
-                "sparse model loaded: %s (%s) on %s",
+                "sparse model loaded: %s@%s (%s) on %s",
                 model_name,
+                self._revision or "default",
                 self._provider,
                 _SPARSE_DEVICE,
             )
 
     @staticmethod
     def _from_pretrained(
-        masked_lm_cls: Any, model_name: str, torch: Any, token: Optional[str]
+        masked_lm_cls: Any,
+        model_name: str,
+        torch: Any,
+        token: Optional[str],
+        revision: Optional[str] = None,
     ) -> Any:
-        """``dtype=`` (transformers 5.x) с откатом на ``torch_dtype=`` (4.x)."""
+        """``dtype=`` (transformers 5.x) с откатом на ``torch_dtype=`` (4.x).
+
+        ``revision`` передаётся в обе ветки: иначе fallback тихо грузил бы
+        мутабельную ветку по умолчанию (M-01 / bandit B615).
+        """
         try:
             return masked_lm_cls.from_pretrained(
                 model_name,
                 dtype=torch.float32,
                 token=token,
+                revision=revision,
             )
         except TypeError:
             # transformers < 5 принимал только torch_dtype (research-01 §5).
@@ -272,6 +308,7 @@ class NeuralSparseEncoder(SparseEncoder):
                 model_name,
                 torch_dtype=torch.float32,
                 token=token,
+                revision=revision,
             )
 
     def _load_idf(self) -> Dict[str, float]:
@@ -291,8 +328,12 @@ class NeuralSparseEncoder(SparseEncoder):
                     model_name=model_name,
                 ) from exc
             token = self._settings.HF_TOKEN.get_secret_value() or None
+            # M-01: idf.json пинится тем же revision, что и веса.
+            revision = str(self._settings.SPARSE_REVISION).strip() or None
             try:
-                path = hf_hub_download(model_name, "idf.json", token=token)
+                path = hf_hub_download(
+                    model_name, "idf.json", token=token, revision=revision
+                )
                 with open(path, encoding="utf-8") as handle:
                     raw = json.load(handle)
             except Exception as exc:
@@ -303,7 +344,12 @@ class NeuralSparseEncoder(SparseEncoder):
                 ) from exc
             idf = {str(token_text): float(weight) for token_text, weight in raw.items()}
             self._idf = idf
-            logger.info("idf.json loaded for %s (%d tokens)", model_name, len(idf))
+            logger.info(
+                "idf.json loaded for %s@%s (%d tokens)",
+                model_name,
+                revision or "default",
+                len(idf),
+            )
             return idf
 
     # ------------------------------------------------------------------ #
