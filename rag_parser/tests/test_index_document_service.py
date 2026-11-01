@@ -13,7 +13,7 @@
 6. иммутабельность REQ-22 (чанки/metadata/payload);
 7. ошибки: ``NoChunksError``, ``ConfigurationError``, ``ModelUnavailableError``
    без изменения хранилища;
-8. изоляция сессий при ``delete``;
+8. изоляция сессий при ``delete`` и ``point.id`` (uuid5 от скоупа и чанка, L-02);
 9. ``IndexResult`` — frozen, ``duration_ms >= 0``;
 10. импорт ``rag_parser.application`` без тяжёлых зависимостей.
 """
@@ -28,11 +28,12 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import List, Optional, Sequence
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import pytest
 
 from rag_parser.application import IndexDocumentService, IndexResult
+from rag_parser.application.index_document import POINT_NAMESPACE
 from rag_parser.core.entities import Chunk
 from rag_parser.core.errors import (
     ConfigurationError,
@@ -252,6 +253,34 @@ def _chunks(document_id: UUID, count: int, *, version: int = 1) -> List[Chunk]:
         )
         for index in range(count)
     ]
+
+
+def _chunks_with_fixed_ids(document_id: UUID, count: int) -> List[Chunk]:
+    """Чанки с предсказуемыми id: один и тот же набор для двух сессий (L-02)."""
+    return [
+        _make_chunk(
+            document_id,
+            sequence=index,
+            text=f"общий текст чанка номер {index}",
+            chunk_id=UUID(f"00000000-0000-0000-0000-{index + 1:012d}"),
+        )
+        for index in range(count)
+    ]
+
+
+def _expected_point_id(
+    chunk: Chunk,
+    *,
+    session_id: str = SESSION_ID,
+    tenant_id: str = TENANT_ID,
+    space_id: str = SPACE_ID,
+) -> UUID:
+    """Эталонная схема id точки: ``uuid5`` от полного скоупа и ``chunk.id``."""
+    return uuid5(
+        POINT_NAMESPACE,
+        f"{tenant_id}:{space_id}:{session_id}:{chunk.id}",
+    )
+
 
 
 class Harness:
@@ -875,6 +904,143 @@ class TestSessionIsolation:
             document_id, session_id=OTHER_SESSION_ID
         )
         assert {payload["document_version"] for payload in other_payloads} == {1}
+
+
+class TestSessionScopedPointIds:
+    """``point.id`` = uuid5(tenant, space, session, chunk.id): сессии изолированы.
+
+    Одинаковые чанки (совпадающие ``chunk.id``), проиндексированные в двух
+    сессиях, — это разные точки: ``upsert`` второй сессии не перезаписывает
+    первую (L-02 аудита I3-T4).
+    """
+
+    def test_identical_chunks_in_two_sessions_are_two_point_sets(self) -> None:
+        document_id = uuid4()
+        chunks = _chunks_with_fixed_ids(document_id, 3)
+        store = RecordingStore(_settings())
+        harness = Harness(store=store)
+
+        harness.index(
+            document_id, chunks, session_id=SESSION_ID, filename="first.docx"
+        )
+        result = harness.index(
+            document_id, chunks, session_id=OTHER_SESSION_ID, filename="second.docx"
+        )
+
+        first_ids = {point.id for point in store.upsert_calls[0]}
+        second_ids = {point.id for point in store.upsert_calls[1]}
+        # 2 сессии × N одинаковых чанков → 2N различных точек, 0 перезаписей.
+        assert len(first_ids) == len(second_ids) == len(chunks)
+        assert first_ids.isdisjoint(second_ids)
+        assert result.deleted == 0
+        assert harness.stats(SESSION_ID).points == len(chunks)
+        assert harness.stats(OTHER_SESSION_ID).points == len(chunks)
+        assert (
+            harness.stats(SESSION_ID).points + harness.stats(OTHER_SESSION_ID).points
+            == 2 * len(chunks)
+        )
+
+        # Payload каждой сессии — свой: filename, session_id и исходный chunk_id.
+        for session_id, filename in (
+            (SESSION_ID, "first.docx"),
+            (OTHER_SESSION_ID, "second.docx"),
+        ):
+            payloads = harness.payloads_for_document(
+                document_id, session_id=session_id
+            )
+            assert len(payloads) == len(chunks)
+            assert {payload["filename"] for payload in payloads} == {filename}
+            assert {payload["session_id"] for payload in payloads} == {session_id}
+            assert {payload["chunk_id"] for payload in payloads} == {
+                str(chunk.id) for chunk in chunks
+            }
+
+    def test_point_id_is_deterministic_across_reindex_in_same_session(self) -> None:
+        document_id = uuid4()
+        chunks = _chunks_with_fixed_ids(document_id, 4)
+        store = RecordingStore(_settings())
+        harness = Harness(store=store)
+
+        harness.index(document_id, chunks)
+        first_ids = {point.id for point in store.upsert_calls[0]}
+        harness.index(document_id, chunks)
+        second_ids = {point.id for point in store.upsert_calls[1]}
+
+        assert second_ids == first_ids
+        assert harness.stats().points == len(chunks)
+        # id не случайны: каждый выводится из скоупа и chunk.id.
+        assert first_ids == {
+            _expected_point_id(chunk, session_id=SESSION_ID) for chunk in chunks
+        }
+
+    def test_payload_chunk_id_is_raw_while_point_id_is_scoped(self) -> None:
+        document_id = uuid4()
+        chunk = _chunks_with_fixed_ids(document_id, 1)[0]
+        store = RecordingStore(_settings())
+
+        Harness(store=store).index(document_id, [chunk])
+
+        point = store.received[0]
+        assert point.payload["chunk_id"] == str(chunk.id)
+        assert point.id == _expected_point_id(chunk, session_id=SESSION_ID)
+        assert point.id != chunk.id
+
+    def test_other_session_changes_point_id_only(self) -> None:
+        """Смена сессии меняет id точки, но payload["chunk_id"] остаётся прежним."""
+        document_id = uuid4()
+        chunk = _chunks_with_fixed_ids(document_id, 1)[0]
+        store = RecordingStore(_settings())
+        harness = Harness(store=store)
+
+        harness.index(document_id, [chunk], session_id=SESSION_ID)
+        harness.index(document_id, [chunk], session_id=OTHER_SESSION_ID)
+
+        first, second = store.upsert_calls[0][0], store.upsert_calls[1][0]
+        assert first.id == _expected_point_id(chunk, session_id=SESSION_ID)
+        assert second.id == _expected_point_id(chunk, session_id=OTHER_SESSION_ID)
+        assert first.id != second.id
+        assert first.payload["chunk_id"] == second.payload["chunk_id"] == str(chunk.id)
+
+    def test_point_id_includes_tenant_and_space(self) -> None:
+        """Скоуп id — tenant:space:session:chunk, как в решении архитектора."""
+        document_id = uuid4()
+        chunk = _chunks_with_fixed_ids(document_id, 1)[0]
+        other_tenant = "00000000-0000-0000-0000-000000000009"
+        other_space = "00000000-0000-0000-0000-00000000000a"
+        store = RecordingStore(_settings())
+        first = Harness(store=store)
+        second = Harness(
+            settings=_settings(
+                DEFAULT_TENANT_ID=other_tenant, DEFAULT_SPACE_ID=other_space
+            ),
+            store=store,
+        )
+
+        first.index(document_id, [chunk], session_id=SESSION_ID)
+        second.index(document_id, [chunk], session_id=SESSION_ID)
+
+        first_id = store.upsert_calls[0][0].id
+        second_id = store.upsert_calls[1][0].id
+        assert first_id == _expected_point_id(chunk, session_id=SESSION_ID)
+        assert second_id == _expected_point_id(
+            chunk,
+            session_id=SESSION_ID,
+            tenant_id=other_tenant,
+            space_id=other_space,
+        )
+        assert first_id != second_id
+        assert (
+            store.stats(
+                RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
+            ).points
+            == 1
+        )
+        assert (
+            store.stats(
+                RetrievalFilters.scoped(SESSION_ID, other_tenant, other_space)
+            ).points
+            == 1
+        )
 
 
 class TestDeleteScope:

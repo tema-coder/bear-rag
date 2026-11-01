@@ -22,6 +22,13 @@ Payload строится **новым dict на каждую точку** ров
 ``chunk.metadata`` только читается, ``text`` (raw) и ``text_for_embedding``
 (обогащённый) не переставляются. В логи уходят только счётчики и
 идентификаторы — без текстов документов и payload (REQ-19).
+
+``point.id`` детерминированно выводится из скоупа и чанка:
+``uuid5(POINT_NAMESPACE, f"{tenant_id}:{space_id}:{session_id}:{chunk.id}")``.
+Поэтому одинаковые чанки в разных сессиях/тенантах/пространствах дают разные
+точки и не перезаписывают друг друга (L-02), а переиндексация в той же сессии
+сохраняет id (внешние ссылки не ломаются). ``POINT_NAMESPACE`` — часть схемы
+ключа: менять его нельзя без миграции индекса.
 """
 
 from __future__ import annotations
@@ -29,6 +36,7 @@ from __future__ import annotations
 import logging
 import time
 from typing import Any, Dict, List, Sequence, Tuple
+from uuid import UUID, uuid5
 
 from rag_parser.application.dto import IndexResult
 from rag_parser.core.config import Settings
@@ -43,9 +51,35 @@ from rag_parser.core.ports import (
     VectorStore,
 )
 
-__all__ = ["IndexDocumentService"]
+__all__ = ["IndexDocumentService", "POINT_NAMESPACE"]
 
 logger = logging.getLogger(__name__)
+
+#: Неймспейс uuid5 для id точек индекса. Часть схемы хранилища: изменение
+#: значения сделает все существующие точки недостижимыми по новым id, поэтому
+#: менять его можно только вместе с миграцией/переиндексацией коллекции.
+POINT_NAMESPACE = UUID("6f1c8f0e-9f2a-4d3b-8c1e-5a7d0b2c4e6f")
+
+
+def _point_id(
+    *,
+    chunk_id: UUID,
+    session_id: str,
+    tenant_id: str,
+    space_id: str,
+) -> UUID:
+    """Id точки, производный от скоупа и чанка (L-02).
+
+    Детерминированный ``uuid5`` (не ``uuid4``): одинаковый чанк в одном скоупе
+    всегда получает одну и ту же точку, а в разных сессиях/тенантах/
+    пространствах — разные, поэтому ``upsert`` чужой сессии не перезаписывает
+    точку. ``payload["chunk_id"]`` при этом остаётся исходным ``str(chunk_id)``.
+    """
+    return uuid5(
+        POINT_NAMESPACE,
+        f"{tenant_id}:{space_id}:{session_id}:{chunk_id}",
+    )
+
 
 
 def _embedding_input(chunk: Chunk) -> str:
@@ -116,7 +150,9 @@ class IndexDocumentService:
     """Индексирует чанки одного документа одной версии (REQ-11).
 
     Зависимости — только порты и ``Settings``: смена провайдера/бэкенда не
-    требует правок use case (REQ-10).
+    требует правок use case (REQ-10). ``point.id`` = ``uuid5`` от
+    (tenant, space, session, chunk.id): менять namespace без миграции индекса
+    нельзя.
     """
 
     def __init__(
@@ -199,7 +235,12 @@ class IndexDocumentService:
 
         points = [
             VectorPoint(
-                id=chunk.id,
+                id=_point_id(
+                    chunk_id=chunk.id,
+                    session_id=session_id,
+                    tenant_id=tenant_id,
+                    space_id=space_id,
+                ),
                 dense=dense_vector,
                 sparse=sparse_vector,
                 payload=_payload(
