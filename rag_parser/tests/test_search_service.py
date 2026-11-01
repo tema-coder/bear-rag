@@ -15,7 +15,9 @@
 7. пустая выдача: ``hits == ()`` без реранкера;
 8. валидация: ``InvalidQueryError`` / ``ConfigurationError``;
 9. clamp ``top_k``/``prefetch``/``rerank_candidates`` (R-4);
-10. иммутабельность фильтров, payload и хитов.
+10. иммутабельность фильтров, payload и хитов;
+11. детерминизм (тай-брейк ``chunk_id``) и источник ``score`` = ``rrf_score``
+    независимо от того, что вернуло хранилище (группа добавлена tester-I3-T5).
 """
 
 from __future__ import annotations
@@ -806,6 +808,85 @@ class TestImmutability:
 
         with pytest.raises(dataclasses.FrozenInstanceError):
             result.top_k = 1  # type: ignore[misc]
+
+
+# --------------------------------------------------------------------------- #
+# 11. Детерминизм и источник ``score`` (добавлено tester-I3-T5)
+# --------------------------------------------------------------------------- #
+
+
+class StaleScoreStore(RecordingStore):
+    """Хранилище с «чужим» ``score``: проверяет, что сервис берёт ``rrf_score``.
+
+    ``InMemoryVectorStore`` сам кладёт ``score=rrf_score``, поэтому без такого
+    подкласса требование REQ-12 «``score`` = ``rrf_score`` без реранка» не
+    проверяется: адаптер I3-T2 вправе вернуть score своей фузии/ветки
+    (мутация ``hits = list(found)`` выживала до этого теста).
+    """
+
+    def search_hybrid(
+        self,
+        dense: Sequence[float],
+        sparse: SparseVector,
+        filters: RetrievalFilters,
+        top_k: int,
+        prefetch: int = 50,
+        rrf_k: int = 60,
+    ) -> List[SearchHit]:
+        hits = super().search_hybrid(
+            dense, sparse, filters, top_k, prefetch=prefetch, rrf_k=rrf_k
+        )
+        return [dataclasses.replace(hit, score=-1.0) for hit in hits]
+
+
+class TestDeterminismAndScoreSource:
+    """REQ-12: тай-брейк ``chunk_id`` asc и ``score`` из ``rrf_score``."""
+
+    def test_equal_rerank_scores_are_ordered_by_chunk_id(self) -> None:
+        """Равные скоры реранкера → ``chunk_id`` по возрастанию (детерминизм).
+
+        RRF-порядок этих точек — ``a, c, b``; при равных скорах порядок обязан
+        стать ``a, b, c`` независимо от порядка, в котором их вернуло
+        хранилище (Qdrant порядок при равных скорах не гарантирует).
+        """
+        harness = Harness(points=_three_points(), reranker=RecordingReranker({}))
+
+        first = harness.search()
+        second = harness.search()
+
+        assert [hit.chunk_id for hit in first.hits] == ["a", "b", "c"]
+        assert len({hit.score for hit in first.hits}) == 1
+        assert [hit.chunk_id for hit in second.hits] == [
+            hit.chunk_id for hit in first.hits
+        ]
+
+    def test_score_is_rrf_score_not_store_score(self) -> None:
+        settings = _settings()
+        filters = RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
+        expected = InMemoryVectorStore(settings)
+        expected.upsert(_three_points())
+        rrf_order = [
+            hit.chunk_id
+            for hit in expected.search_hybrid(
+                QUERY_DENSE, QUERY_SPARSE, filters, top_k=50, prefetch=50, rrf_k=60
+            )
+        ]
+
+        for reranker in (RecordingReranker(RERANK_SCORES), None):
+            store = StaleScoreStore(settings)
+            store.upsert(_three_points())
+            service = SearchService(
+                FakeEmbeddingProvider(),
+                FakeSparseEncoder(),
+                reranker,
+                store,
+                settings,
+            )
+            result = service.execute(QUERY, filters, use_rerank=False)
+
+            assert [hit.chunk_id for hit in result.hits] == rrf_order
+            assert all(hit.score == hit.rrf_score for hit in result.hits)
+            assert all(hit.score != -1.0 for hit in result.hits)
 
 
 # --------------------------------------------------------------------------- #
