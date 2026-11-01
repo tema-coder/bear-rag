@@ -54,6 +54,7 @@ from rag_parser.core.errors import (
     VectorStoreUnavailableError,
 )
 from rag_parser.core.interfaces import DocumentError
+from rag_parser.core.ids import canonical_document_id
 from rag_parser.core.ports import RetrievalFilters
 from rag_parser.parsers.result_mapper import map_parse_result_to_parsed_document
 
@@ -315,6 +316,8 @@ def _run(
     """
     path = _resolve_path(args.path)
     document_uuid = _document_uuid(args.document_id, path)
+    # L-01: payload, фильтры и вывод CLI — одна каноническая dashed-форма.
+    document_id = canonical_document_id(document_uuid)
     if args.document_version < 1:
         raise _UsageError("--document-version must be >= 1")
     if services is None:
@@ -330,7 +333,7 @@ def _run(
     chunks = _chunk(parsed_document, document_uuid, args, services)
 
     index_result = services.indexer.execute(
-        document_id=str(document_uuid),
+        document_id=document_id,
         chunks=chunks,
         session_id=args.session_id,
         filename=path.name,
@@ -342,7 +345,7 @@ def _run(
     )
     return {
         "parse": {
-            "document_id": str(document_uuid),
+            "document_id": document_id,
             "filename": path.name,
             "format": parse_result.format,
             "chunks": len(chunks),

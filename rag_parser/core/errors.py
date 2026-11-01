@@ -19,6 +19,7 @@ __all__ = [
     "InvalidQueryError",
     "ModelUnavailableError",
     "NoChunksError",
+    "TooManyChunksError",
     "VectorStoreUnavailableError",
 ]
 
@@ -61,6 +62,24 @@ class NoChunksError(RuntimeError):
     ошибку в ``400`` с кодом ``no_chunks``; текст сообщения не содержит
     содержимого документа (REQ-19).
     """
+
+
+class TooManyChunksError(RuntimeError):
+    """Документ превысил ``MAX_CHUNKS_PER_DOCUMENT`` (M-02 security-I4-T7).
+
+    Поднимается use case-ом индексации **до** любых побочных эффектов
+    (до ``delete``/``upsert``) и до расчёта векторов, поэтому индекс не
+    меняется. ``count``/``limit`` — только числа: текст чанков и ``str(exc)``
+    в ответ/лог не попадают (REQ-19). API-слой мапит ошибку в ``413``
+    ``too_many_chunks``.
+    """
+
+    def __init__(self, count: int, limit: int) -> None:
+        super().__init__(
+            f"document has {count} chunks, the limit is {limit}"
+        )
+        self.count = int(count)
+        self.limit = int(limit)
 
 
 class InvalidQueryError(RuntimeError):

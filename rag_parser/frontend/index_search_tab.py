@@ -31,6 +31,7 @@ Streamlit — только транспорт отображения.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Mapping, Protocol, Sequence
 from uuid import UUID
@@ -45,6 +46,7 @@ from rag_parser.core.errors import (
     NoChunksError,
     VectorStoreUnavailableError,
 )
+from rag_parser.core.ids import canonical_document_id
 from rag_parser.core.ports import RetrievalFilters
 
 if TYPE_CHECKING:  # pragma: no cover - только для аннотаций
@@ -58,12 +60,32 @@ __all__ = [
     "models_rows",
     "render_tab",
     "run_search",
+    "safe_session_id",
 ]
 
 logger = logging.getLogger(__name__)
 
 #: Максимальная длина текста хита в таблице выдачи (символы).
 HIT_TEXT_PREVIEW: int = 200
+
+#: L-03: предел длины ``session_id`` в текстовом логе и разрешённые символы.
+SESSION_LOG_MAX_CHARS: int = 64
+_UNSAFE_SESSION_CHARS = re.compile(r"[^A-Za-z0-9_.:@-]")
+
+
+def safe_session_id(value: Any) -> str:
+    """Санитизирует ``session_id`` перед текстовым логированием (L-03).
+
+    ``session_id`` — свободный текст из ``st.text_input``; переводы строк и
+    управляющие символы позволяли подделать строку лога (CWE-117). Всё, что
+    не входит в безопасный allowlist ``[A-Za-z0-9_.:@-]``, заменяется на
+    ``_``, результат обрезается до :data:`SESSION_LOG_MAX_CHARS`. В ACL,
+    фильтры и возвращаемые значения уходит исходное значение — функция
+    используется только для логов.
+    """
+    text = value if isinstance(value, str) else str(value)
+    return _UNSAFE_SESSION_CHARS.sub("_", text)[:SESSION_LOG_MAX_CHARS]
+
 
 #: Человекочитаемые тексты ошибок: наружу не уходит ни ``str(exc)``,
 #: ни traceback (REQ-19).
@@ -146,13 +168,23 @@ def _filters(
     session_id: str,
     document_id: str | None = None,
 ) -> RetrievalFilters:
-    """Полный скоуп запроса: session из UI, tenant/space — только ENV."""
+    """Полный скоуп запроса: session из UI, tenant/space — только ENV.
+
+    L-01: ``document_id`` приводится к канонической dashed-форме — в
+    ``DocumentStore`` id лежит как ``uuid4().hex``, а payload/фильтры
+    хранилища сравниваются в одной форме. Иначе удаление выбранного
+    документа находило 0 точек.
+    """
     tenant_id, space_id = _tenant_scope(services)
     return RetrievalFilters.scoped(
         session_id,
         tenant_id,
         space_id,
-        document_id=document_id,
+        document_id=(
+            canonical_document_id(document_id)
+            if document_id is not None
+            else None
+        ),
     )
 
 
@@ -361,7 +393,7 @@ def index_document(
     if not chunks:
         raise NoChunksError(f"document {document_id!r} has no chunks")
     result: IndexResult = services.indexer.execute(
-        document_id=str(document_uuid),
+        document_id=canonical_document_id(document_uuid),
         chunks=chunks,
         session_id=session_id,
         filename=str(document.get("filename") or ""),
@@ -369,11 +401,12 @@ def index_document(
         document_version=document_version,
     )
     # REQ-19: только счётчики и идентификаторы — ни текста, ни имени файла.
+    # L-03: session_id в логе санитизирован (без переводов строк).
     logger.info(
         "index_tab_indexed document_id=%s session_id=%s version=%s "
         "indexed=%d deleted=%d duration_ms=%.1f",
         document_id,
-        session_id,
+        safe_session_id(session_id),
         document_version,
         result.indexed,
         result.deleted,
@@ -407,7 +440,7 @@ def delete_index(
     ).points
     logger.info(
         "index_tab_delete session_id=%s document_id=%s deleted=%d points=%d",
-        session_id,
+        safe_session_id(session_id),
         document_id if document_id is not None else "*",
         deleted,
         remaining,
@@ -479,7 +512,7 @@ def run_search(
     logger.info(
         "index_tab_search session_id=%s document_id=%s hits=%d top_k=%d "
         "rerank=%s query_len=%d total_ms=%.1f",
-        session_id,
+        safe_session_id(session_id),
         document_id if document_id is not None else "*",
         len(result.hits),
         result.top_k,

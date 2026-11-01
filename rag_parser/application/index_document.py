@@ -41,7 +41,12 @@ from uuid import UUID, uuid5
 from rag_parser.application.dto import IndexResult
 from rag_parser.core.config import Settings
 from rag_parser.core.entities import Chunk
-from rag_parser.core.errors import ConfigurationError, NoChunksError
+from rag_parser.core.errors import (
+    ConfigurationError,
+    NoChunksError,
+    TooManyChunksError,
+)
+from rag_parser.core.ids import canonical_document_id
 from rag_parser.core.ports import (
     EmbeddingProvider,
     RetrievalFilters,
@@ -105,6 +110,28 @@ def _batch_size(name: str, value: Any) -> int:
     if size <= 0:
         raise ConfigurationError(f"{name} must be greater than 0; got {size}")
     return size
+
+
+def _max_chunks(settings: Any) -> int:
+    """Предел чанков на документ из настроек (M-02).
+
+    ``Settings`` валидирует диапазон на старте, но use case принимает и
+    произвольный объект настроек (тесты/CLI): некорректное значение — это
+    ``ConfigurationError``, а не отключённая защита. Отсутствие атрибута
+    трактуется как дефолт ``10_000`` (совместимость со stub-настройками).
+    """
+    raw = getattr(settings, "MAX_CHUNKS_PER_DOCUMENT", 10_000)
+    try:
+        limit = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(
+            f"MAX_CHUNKS_PER_DOCUMENT must be an integer; got {raw!r}"
+        ) from exc
+    if limit <= 0:
+        raise ConfigurationError(
+            f"MAX_CHUNKS_PER_DOCUMENT must be greater than 0; got {limit}"
+        )
+    return limit
 
 
 def _payload(
@@ -196,6 +223,8 @@ class IndexDocumentService:
 
         Raises:
             NoChunksError: ``chunks`` пуст — индексировать нечего.
+            TooManyChunksError: чанков больше ``MAX_CHUNKS_PER_DOCUMENT``;
+                проверка стоит до ``delete``/``upsert``, индекс не меняется.
             ConfigurationError: неполный скоуп (``session_id``), чанк из
                 другого документа/версии, пустой ``text`` или неположительный
                 размер батча.
@@ -210,6 +239,15 @@ class IndexDocumentService:
             raise NoChunksError(
                 f"document {document_id!r} has no chunks to index"
             )
+
+        # L-01: payload, фильтры и сравнение чанков — одна каноническая форма
+        # (dashed UUID), даже если вызывающий передал 32-hex.
+        document_id = canonical_document_id(document_id)
+        # M-02: предел проверяется до расчёта векторов и до delete/upsert —
+        # при превышении индекс не меняется.
+        limit = _max_chunks(self._settings)
+        if len(items) > limit:
+            raise TooManyChunksError(len(items), limit)
 
         tenant_id = self._settings.DEFAULT_TENANT_ID
         space_id = self._settings.DEFAULT_SPACE_ID
@@ -306,7 +344,9 @@ class IndexDocumentService:
                 но не текст (REQ-19).
         """
         for chunk in chunks:
-            if str(chunk.document_id) != document_id:
+            if canonical_document_id(str(chunk.document_id)) != canonical_document_id(
+                document_id
+            ):
                 raise ConfigurationError(
                     f"chunk {chunk.id} belongs to document "
                     f"{str(chunk.document_id)!r}, not {document_id!r}"

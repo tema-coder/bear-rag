@@ -30,6 +30,12 @@ DEFAULT_SPARSE_MODEL_NAME = (
 HF_REVISION_MAX_LEN = 200
 HF_REVISION_PATTERN = re.compile(r"^[A-Za-z0-9._/-]+$")
 
+# M-02 (security-I4-T7): границы предела чанков на документ. Нижняя граница
+# не даёт «выключить» защиту почти нулевым лимитом, верхняя — оставляет
+# запас для очень больших документов (10k по умолчанию).
+MAX_CHUNKS_PER_DOCUMENT_MIN = 100
+MAX_CHUNKS_PER_DOCUMENT_MAX = 1_000_000
+
 
 def _check_hf_revision(value: str) -> str:
     """Нормализует revision: ``strip``, запрет пробелов/``..``/лишних символов."""
@@ -136,6 +142,10 @@ class Settings(BaseSettings):
     EMBEDDING_DEVICE: str = "auto"  # auto | cpu | cuda
     EMBEDDING_DTYPE: str = "auto"  # auto | float32 | float16
     EMBEDDING_BATCH_SIZE: int = 32
+    # M-02 (security-I4-T7): предел числа чанков/векторов на один документ.
+    # Проверяется use case-ом до delete/upsert и до расчёта векторов: один
+    # запрос не может материализовать неограниченный объём памяти.
+    MAX_CHUNKS_PER_DOCUMENT: int = 10_000
     EMBEDDING_MAX_TOKENS: int = 8192
     EMBEDDING_QUERY_INSTRUCTION: str = DEFAULT_EMBEDDING_QUERY_INSTRUCTION
 
@@ -256,6 +266,19 @@ class Settings(BaseSettings):
     @classmethod
     def _check_qdrant_mode(cls, value: str) -> str:
         return _check_choice(value, QDRANT_MODE_CHOICES, "QDRANT_MODE")
+
+    @field_validator("MAX_CHUNKS_PER_DOCUMENT")
+    @classmethod
+    def _check_max_chunks_per_document(cls, value: int) -> int:
+        # Слишком маленький лимит сломал бы индексацию обычных документов,
+        # слишком большой — не защищает от OOM (M-02).
+        if not MAX_CHUNKS_PER_DOCUMENT_MIN <= value <= MAX_CHUNKS_PER_DOCUMENT_MAX:
+            raise ValueError(
+                "MAX_CHUNKS_PER_DOCUMENT must be between "
+                f"{MAX_CHUNKS_PER_DOCUMENT_MIN} and "
+                f"{MAX_CHUNKS_PER_DOCUMENT_MAX}; got {value}"
+            )
+        return value
 
     @field_validator("VECTOR_STORE")
     @classmethod

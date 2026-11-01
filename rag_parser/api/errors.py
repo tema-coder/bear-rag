@@ -38,6 +38,7 @@ from rag_parser.core.errors import (
     InvalidQueryError,
     ModelUnavailableError,
     NoChunksError,
+    TooManyChunksError,
     VectorStoreUnavailableError,
 )
 
@@ -57,6 +58,7 @@ _INVALID_QUERY_DETAIL = "Invalid search query"
 _VECTOR_STORE_DETAIL = "Vector store is unavailable"
 _CONFIGURATION_DETAIL = "Service configuration error"
 _INVALID_PARAMS_DETAIL = "Invalid request parameters"
+_TOO_MANY_CHUNKS_DETAIL = "Document has too many chunks"
 
 
 class ApiError(Exception):
@@ -83,6 +85,7 @@ def api_error(status_code: int, code: str, message: str) -> ApiError:
 _DOMAIN_ERRORS: tuple[type[BaseException], ...] = (
     ApiError,
     NoChunksError,
+    TooManyChunksError,
     InvalidQueryError,
     ModelUnavailableError,
     ConfigurationError,
@@ -97,9 +100,9 @@ def vector_store_errors() -> Iterator[None]:
     Используется роутами вокруг обращений к use case-ам и хранилищу
     (``indexer.execute`` / ``searcher.execute`` / ``store.delete``/``stats``).
     Любое исключение, кроме доменных ошибок (``NoChunksError``,
-    ``InvalidQueryError``, ``ModelUnavailableError``, ``ConfigurationError``,
-    ``VectorStoreUnavailableError``), означает отказ внешнего компонента и
-    переводится в :class:`VectorStoreUnavailableError`.
+    ``TooManyChunksError``, ``InvalidQueryError``, ``ModelUnavailableError``,
+    ``ConfigurationError``, ``VectorStoreUnavailableError``), означает отказ
+    внешнего компонента и переводится в :class:`VectorStoreUnavailableError`.
 
     Текст исходного исключения **не копируется** (I-02): он может содержать
     URL Qdrant или ключ. Исходное исключение сохраняется только в цепочке
@@ -173,6 +176,25 @@ async def _handle_no_chunks(request: Request, exc: NoChunksError) -> JSONRespons
         status_code=400,
         content=_body(_NO_CHUNKS_DETAIL, "no_chunks"),
     )
+
+
+async def _handle_too_many_chunks(
+    request: Request, exc: TooManyChunksError
+) -> JSONResponse:
+    """413 ``too_many_chunks``: только числа, без текста и ``str(exc)`` (M-02)."""
+    logger.warning(
+        "too_many_chunks path=%s count=%d limit=%d",
+        request.url.path,
+        exc.count,
+        exc.limit,
+    )
+    _log_operation_failure(request, "too_many_chunks")
+    body = {
+        **_body(_TOO_MANY_CHUNKS_DETAIL, "too_many_chunks"),
+        "count": exc.count,
+        "limit": exc.limit,
+    }
+    return JSONResponse(status_code=413, content=body)
 
 
 async def _handle_invalid_query(
@@ -256,6 +278,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     """
     app.add_exception_handler(ApiError, _handle_api_error)
     app.add_exception_handler(NoChunksError, _handle_no_chunks)
+    app.add_exception_handler(TooManyChunksError, _handle_too_many_chunks)
     app.add_exception_handler(InvalidQueryError, _handle_invalid_query)
     app.add_exception_handler(ModelUnavailableError, _handle_model_unavailable)
     app.add_exception_handler(

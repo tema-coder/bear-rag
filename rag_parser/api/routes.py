@@ -66,6 +66,7 @@ from rag_parser.core.errors import (
     NoChunksError,
     VectorStoreUnavailableError,
 )
+from rag_parser.core.ids import canonical_document_id
 from rag_parser.core.interfaces import (
     DocumentError,
     DocumentParseError,
@@ -267,8 +268,10 @@ async def parse_document(
     except ValueError as exc:
         raise _error(400, str(exc), "invalid_params") from exc
     except Exception as exc:  # noqa: BLE001 - last resort guard
-        logger.exception("Failed to parse %s", filename)
-        raise _error(500, f"Parsing failed: {exc}", "internal_error") from exc
+        # L-04: тело без str(exc) — текст исключения парсера может содержать
+        # пути и фрагменты документа. В лог уходит только класс ошибки.
+        logger.error("parse_failed error_class=%s", type(exc).__name__)
+        raise _error(500, "Parsing failed", "internal_error") from exc
     finally:
         temp_path.unlink(missing_ok=True)
 
@@ -585,6 +588,7 @@ def _disconnected_status(error: str) -> VectorStoreStatus:
     responses={
         400: {"model": ErrorResponse},
         404: {"model": ErrorResponse},
+        413: {"model": ErrorResponse},
         503: {"model": ErrorResponse},
     },
 )
@@ -646,12 +650,12 @@ async def index_document(
         "index_started",
         **request_fields(http_request, chunks=len(architectural_chunks)),
     )
-    # Строка документа в payload/сравнении — нормализованный UUID: путь может
-    # прийти как 32-hex (BaseParser), а маппер и хранилище сравнивают UUID.
-    # Непредвиденный отказ хранилища/провайдера → 503 qdrant_unavailable (D-02).
+    # Строка документа в payload/сравнении — каноническая dashed-форма UUID
+    # (L-01): путь может прийти как 32-hex (BaseParser), а маппер, payload и
+    # фильтры хранилища сравнивают одну форму.
     with vector_store_errors():
         result = services.indexer.execute(
-            document_id=str(document_uuid),
+            document_id=canonical_document_id(document_uuid),
             chunks=architectural_chunks,
             session_id=request.session_id,
             filename=document.get("filename") or "",
@@ -697,9 +701,11 @@ async def search_documents(
     покомпонентными таймингами после успеха. Текст запроса в лог не идёт.
     """
     # Тело валидирует document_id как UUID (D-05), хранилище сравнивает строки:
-    # в фильтр и событие идёт каноническая dashed-форма.
+    # в фильтр и событие идёт каноническая dashed-форма (L-01).
     document_id = (
-        str(request.document_id) if request.document_id is not None else None
+        canonical_document_id(request.document_id)
+        if request.document_id is not None
+        else None
     )
     log_event(
         "search_started",
@@ -794,7 +800,9 @@ async def delete_document(
     идемпотентным остаётся только ``DELETE /api/index`` (вся сессия).
     """
     document_uuid = _document_uuid(document_id)
-    filters = _scope(session_id, document_id=str(document_uuid))
+    filters = _scope(
+        session_id, document_id=canonical_document_id(document_uuid)
+    )
     with vector_store_errors():
         points = services.store.stats(filters).points
         if points == 0:

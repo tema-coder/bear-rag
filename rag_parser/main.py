@@ -55,6 +55,44 @@ app = FastAPI(
 # A.8/REQ-17: доменные ошибки векторного контура -> {"detail", "error"}.
 register_exception_handlers(app)
 
+#: L-02 (security-I4-T7): предел JSON-тела для векторного контура. `/api/parse`
+#: и загрузки не затрагиваются — там действует ``MAX_FILE_SIZE_MB``.
+JSON_BODY_LIMIT_BYTES = 1024 * 1024
+
+#: Точные JSON-эндпоинты (``/api/index/{id}`` покрывается префиксом).
+_JSON_BODY_PATHS = ("/api/index", "/api/search", "/api/models")
+
+
+def _is_json_body_limited(path: str) -> bool:
+    """Ограничен ли путь лимитом JSON-тела (``/api/index*``/search/models)."""
+    return path in _JSON_BODY_PATHS or path.startswith("/api/index/")
+
+
+@app.middleware("http")
+async def limit_json_body(request: Request, call_next):
+    """413 ``payload_too_large`` для больших тел JSON-эндпоинтов (L-02).
+
+    Проверяется только объявленный ``Content-Length``: тело до лимита
+    читается как обычно, а ``/api/parse``/multipart-загрузки не затрагиваются
+    (REQ-13/REQ-17, A.8).
+    """
+    if _is_json_body_limited(request.url.path):
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                length = int(declared)
+            except ValueError:
+                length = None
+            if length is not None and length > JSON_BODY_LIMIT_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={
+                        "detail": "Request body is too large",
+                        "error": "payload_too_large",
+                    },
+                )
+    return await call_next(request)
+
 
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
@@ -77,7 +115,22 @@ async def log_requests(request: Request, call_next):
 async def validation_exception_handler(
     request: Request, exc: RequestValidationError
 ) -> JSONResponse:
-    logger.warning("validation_error", path=request.url.path, errors=exc.errors())
+    """400 ``invalid_params`` без тела запроса в логе (M-03, REQ-19).
+
+    ``exc.errors()`` в pydantic v2 содержит ключ ``input`` с сырым значением
+    (в т.ч. текст query), поэтому в лог уходят только ``loc``/``type``/``msg``.
+    """
+    safe_errors = [
+        {
+            "loc": list(error.get("loc", ())),
+            "type": str(error.get("type", "")),
+            "msg": str(error.get("msg", "")),
+        }
+        for error in exc.errors()
+    ]
+    logger.warning(
+        "validation_error", path=request.url.path, errors=safe_errors
+    )
     return JSONResponse(
         status_code=400,
         content={"detail": _INVALID_PARAMS_DETAIL, "error": "invalid_params"},

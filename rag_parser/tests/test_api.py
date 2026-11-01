@@ -439,13 +439,16 @@ class TestParseErrors:
             format = "text"
 
             def parse(self, file_path):
-                raise RuntimeError("boom")
+                raise RuntimeError("boom do-not-leak")
 
         monkeypatch.setattr(routes, "get_parser", lambda filename, **kw: Boom())
         files, data = upload(text_files["txt_utf8"])
         response = client.post("/api/parse", files=files, data=data)
         assert response.status_code == 500
-        assert "boom" in response.json()["detail"]
+        # L-04: тело фиксированное, str(exc) внешней библиотеки не течёт.
+        assert response.json()["detail"] == "Parsing failed"
+        assert "boom" not in response.text
+        assert "do-not-leak" not in response.text
 
 
 class TestDownload:
