@@ -29,7 +29,9 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
+from typing import Any
 
+from rag_parser.api.observability import log_event
 from rag_parser.application.index_document import IndexDocumentService
 from rag_parser.application.search import SearchService
 from rag_parser.core.config import Settings, settings as default_settings
@@ -79,15 +81,55 @@ _services: PipelineServices | None = None
 _lock = threading.Lock()
 
 
+def _log_model_loaded(role: str, provider: Any) -> None:
+    """Эмитит ``model_loaded`` по ``info()`` собранного провайдера (REQ-19).
+
+    Событие фиксирует факт **сборки** провайдера в composition root и
+    ``loaded`` из ``info()``. Реальная ленивая загрузка весов происходит при
+    первом ``embed``/``encode``/``rerank`` — её момент будет логироваться в
+    I5; здесь загрузки нет (REQ-25).
+
+    Телеметрия не должна ронять сборку графа: если ``info()`` отказал,
+    событие всё равно пишется с безопасным ``provider=<type>`` и
+    ``loaded=False``.
+    """
+    try:
+        info = provider.info()
+    except Exception:  # noqa: BLE001 - телеметрия не ломает composition root
+        log_event(
+            "model_loaded",
+            role=role,
+            provider=type(provider).__name__,
+            loaded=False,
+        )
+        return
+    log_event(
+        "model_loaded",
+        role=info.role,
+        provider=info.provider,
+        model_name=info.model_name,
+        revision=info.revision,
+        device=info.device,
+        dtype=info.dtype,
+        loaded=info.loaded,
+    )
+
+
 def _build_services(settings: Settings) -> PipelineServices:
     """Собирает граф сервисов на заданных настройках (без кэширования).
 
     Порядок фиксирован: сначала провайдеры и хранилище, затем **однократная**
-    инициализация схемы коллекции (F-2), затем use case-ы.
+    инициализация схемы коллекции (F-2), затем use case-ы. После сборки
+    каждого провайдера эмитится ``model_loaded`` (REQ-19) — ровно один раз
+    на провайдера за жизнь графа.
     """
     embedding = build_embedding_provider()
+    _log_model_loaded("dense", embedding)
     sparse = build_sparse_encoder(settings)
+    _log_model_loaded("sparse", sparse)
     reranker = build_reranker()
+    if reranker is not None:
+        _log_model_loaded("rerank", reranker)
     store = build_vector_store(settings)
     # F-2: единственная точка вызова в приложении — здесь, до сервисов.
     store.ensure_collection()

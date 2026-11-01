@@ -24,6 +24,13 @@ import logging
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from rag_parser.api.observability import (
+    elapsed_ms,
+    has_context,
+    log_event,
+    request_fields,
+)
+from rag_parser.core.config import settings
 from rag_parser.core.errors import (
     ConfigurationError,
     InvalidQueryError,
@@ -69,6 +76,37 @@ def _body(detail: str, code: str) -> dict:
     return {"detail": detail, "error": code}
 
 
+def _operation(path: str) -> str | None:
+    """Операция векторного контура по пути запроса (REQ-19)."""
+    if path.startswith("/api/index"):
+        return "index"
+    if path == "/api/search":
+        return "search"
+    return None
+
+
+def _log_operation_failure(request: Request, code: str) -> None:
+    """Эмитит ``index_failed``/``search_failed``, если роут уже начался.
+
+    Контекст (``document_id``/``session_id`` и метка времени) выставляет
+    роут через :func:`rag_parser.api.observability.remember`; для 404 он
+    отсутствует, поэтому событие не пишется. В поля идёт только машинный
+    код ошибки — ``str(exc)`` может содержать текст документа или адрес
+    хранилища (I-02).
+    """
+    operation = _operation(request.url.path)
+    if operation is None or not has_context(request):
+        return
+    log_event(
+        f"{operation}_failed",
+        **request_fields(
+            request,
+            error=code,
+            duration_ms=elapsed_ms(request),
+        ),
+    )
+
+
 async def _handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
     logger.warning(
         "api_error path=%s status=%d code=%s",
@@ -76,6 +114,7 @@ async def _handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
         exc.status_code,
         exc.code,
     )
+    _log_operation_failure(request, exc.code)
     return JSONResponse(
         status_code=exc.status_code,
         content=_body(exc.message, exc.code),
@@ -85,6 +124,7 @@ async def _handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
 async def _handle_no_chunks(request: Request, exc: NoChunksError) -> JSONResponse:
     # Текст исключения может содержать id документа — в ответ и лог не идёт.
     logger.warning("no_chunks path=%s", request.url.path)
+    _log_operation_failure(request, "no_chunks")
     return JSONResponse(
         status_code=400,
         content=_body(_NO_CHUNKS_DETAIL, "no_chunks"),
@@ -96,6 +136,7 @@ async def _handle_invalid_query(
 ) -> JSONResponse:
     # Причина/длина есть в exc, но ответ получает краткую безопасную форму.
     logger.warning("invalid_query path=%s", request.url.path)
+    _log_operation_failure(request, "invalid_query")
     return JSONResponse(
         status_code=400,
         content=_body(_INVALID_QUERY_DETAIL, "invalid_query"),
@@ -117,6 +158,7 @@ async def _handle_model_unavailable(
         role,
         exc.model_name or "",
     )
+    _log_operation_failure(request, "model_unavailable")
     return JSONResponse(
         status_code=503,
         content=_body(detail, "model_unavailable"),
@@ -132,6 +174,13 @@ async def _handle_vector_store_unavailable(
         request.url.path,
         type(exc).__name__,
     )
+    # REQ-19: событие недоступности хранилища + провал самой операции.
+    log_event(
+        "qdrant_unavailable",
+        collection=settings.QDRANT_COLLECTION,
+        error_class=type(exc).__name__,
+    )
+    _log_operation_failure(request, "qdrant_unavailable")
     return JSONResponse(
         status_code=503,
         content=_body(_VECTOR_STORE_DETAIL, "qdrant_unavailable"),
@@ -146,6 +195,7 @@ async def _handle_configuration(
         request.url.path,
         type(exc).__name__,
     )
+    _log_operation_failure(request, "configuration_error")
     return JSONResponse(
         status_code=500,
         content=_body(_CONFIGURATION_DETAIL, "configuration_error"),

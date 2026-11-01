@@ -14,6 +14,7 @@ from fastapi import (
     Form,
     HTTPException,
     Query,
+    Request,
     UploadFile,
 )
 from fastapi.responses import Response
@@ -29,6 +30,13 @@ from rag_parser.api.dependencies import (
     validate_upload,
 )
 from rag_parser.api.errors import api_error
+from rag_parser.api.observability import (
+    STARTED_KEY,
+    elapsed_ms,
+    log_event,
+    remember,
+    request_fields,
+)
 from rag_parser.api.schemas import (
     ArchitecturalChunkResponse,
     ChunkingType,
@@ -465,7 +473,9 @@ def _scope(session_id: str, *, document_id: Optional[str] = None) -> RetrievalFi
     )
 
 
-def _parse_search_request(body: dict = Body(...)) -> SearchRequest:
+def _parse_search_request(
+    http_request: Request, body: dict = Body(...)
+) -> SearchRequest:
     """Разбирает тело ``POST /api/search`` с кодами ошибок A.8.
 
     Pydantic-валидация сама по себе даёт ``invalid_params``. Для ошибок
@@ -473,7 +483,21 @@ def _parse_search_request(body: dict = Body(...)) -> SearchRequest:
     A.8 требует ``invalid_query``; прочие ошибки тела (лишнее поле, границы
     ``top_k``) остаются ``invalid_params``. Роут получает уже готовую схему,
     поэтому не содержит ``try/except`` вокруг доменных ошибок.
+
+    Для REQ-19 в ``request.state`` сохраняются только безопасные поля
+    (``session_id``/``document_id`` и метка времени): текст запроса в
+    контекст ошибки не попадает, но ``search_failed`` получает сессию и
+    ``duration_ms``.
     """
+    safe_fields = {STARTED_KEY: time.perf_counter()}
+    if isinstance(body, dict):
+        raw_session = body.get("session_id")
+        raw_document = body.get("document_id")
+        if isinstance(raw_session, str) and raw_session:
+            safe_fields["session_id"] = raw_session
+        if isinstance(raw_document, str) and raw_document:
+            safe_fields["document_id"] = raw_document
+    remember(http_request, **safe_fields)
     try:
         return SearchRequest.model_validate(body)
     except ValidationError as exc:
@@ -545,6 +569,7 @@ def _disconnected_status(error: str) -> VectorStoreStatus:
 )
 async def index_document(
     document_id: str,
+    http_request: Request,
     body: Optional[IndexRequest] = Body(default=None),
     services: PipelineServices = Depends(get_services),
 ) -> IndexResponse:
@@ -554,12 +579,17 @@ async def index_document(
     чанки восстанавливаются из ``chunk.to_dict()`` и маппятся в архитектурные
     ``Chunk`` с сохранением порядка. Скоуп записи — только ``session_id`` из
     тела + tenant/space из ENV (R-5).
+
+    События REQ-19: ``index_started`` — после проверки 404 и до сервиса,
+    ``index_finished`` — после ответа. Текст чанков и имя файла в лог не
+    попадают: событие получает только количество чанков.
     """
     from rag_parser.chunkers.chunk_mapper import (
         map_internal_to_architectural_chunk,
     )
     from rag_parser.core.retrieval import chunks_from_dicts
 
+    started = time.perf_counter()
     request = body if body is not None else IndexRequest()
     document_uuid = _document_uuid(document_id)
     document = document_store.get(document_id)
@@ -569,6 +599,14 @@ async def index_document(
             "not_found",
             f"Document {document_id} not found",
         )
+    # Контекст ошибок (index_failed) — только безопасные поля; метка времени
+    # нужна обработчику для duration_ms. 404 выше сюда не доходит.
+    remember(
+        http_request,
+        document_id=document_id,
+        session_id=request.session_id,
+        **{STARTED_KEY: started},
+    )
 
     internal_chunks = chunks_from_dicts(document.get("chunks") or [])
     if not internal_chunks:
@@ -583,6 +621,10 @@ async def index_document(
         )
         for chunk in internal_chunks
     ]
+    log_event(
+        "index_started",
+        **request_fields(http_request, chunks=len(architectural_chunks)),
+    )
     # Строка документа в payload/сравнении — нормализованный UUID: путь может
     # прийти как 32-hex (BaseParser), а маппер и хранилище сравнивают UUID.
     result = services.indexer.execute(
@@ -594,7 +636,19 @@ async def index_document(
         document_version=request.document_version,
     )
     # A.8: в ответе document_id — строка ровно как в пути.
-    return IndexResponse.from_result(replace(result, document_id=document_id))
+    response = IndexResponse.from_result(replace(result, document_id=document_id))
+    log_event(
+        "index_finished",
+        **request_fields(
+            http_request,
+            indexed=result.indexed,
+            deleted=result.deleted,
+            embedded_batches=result.embedded_batches,
+            sparse_batches=result.sparse_batches,
+            duration_ms=elapsed_ms(http_request),
+        ),
+    )
+    return response
 
 
 @router.post(
@@ -615,7 +669,18 @@ async def search_documents(
     Доменные ошибки (``InvalidQueryError``/``VectorStoreUnavailableError``/
     ``ModelUnavailableError``) не ловятся здесь — их мапит
     :mod:`rag_parser.api.errors`.
+
+    События REQ-19: ``search_started`` до сервиса и ``search_finished`` с
+    покомпонентными таймингами после успеха. Текст запроса в лог не идёт.
     """
+    log_event(
+        "search_started",
+        session_id=request.session_id,
+        document_id=request.document_id,
+        top_k=request.top_k,
+        prefetch=request.prefetch,
+        use_rerank=request.rerank,
+    )
     filters = _scope(
         request.session_id,
         document_id=request.document_id,
@@ -626,6 +691,17 @@ async def search_documents(
         top_k=request.top_k,
         prefetch=request.prefetch,
         use_rerank=request.rerank,
+    )
+    timings = result.timings
+    log_event(
+        "search_finished",
+        session_id=request.session_id,
+        hits=len(result.hits),
+        embedding_ms=timings.embedding_ms,
+        sparse_ms=timings.sparse_ms,
+        search_ms=timings.search_ms,
+        rerank_ms=timings.rerank_ms,
+        total_ms=timings.total_ms,
     )
     # Текст хитов усекается до TREE_TEXT_PREVIEW_LEN внутри схемы (A.8).
     return SearchResponse.from_result(result)
@@ -645,6 +721,13 @@ async def models(
     try:
         stats = services.store.stats(filters)
     except (VectorStoreUnavailableError, RuntimeError) as exc:
+        # REQ-19: недоступность хранилища — событие, а не 5xx. В поля идут
+        # только имя коллекции и класс исключения (ни URL, ни ключа).
+        log_event(
+            "qdrant_unavailable",
+            collection=settings.QDRANT_COLLECTION,
+            error_class=type(exc).__name__,
+        )
         # В тело уходит только класс исключения: URL/ключ/str(exc) — нет.
         failed = _disconnected_status(type(exc).__name__)
         vector_store_status = failed
