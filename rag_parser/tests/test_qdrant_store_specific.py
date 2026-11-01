@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import traceback
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -1432,3 +1433,140 @@ class TestEnvironmentExamples:
 
         assert "VECTOR_STORE=qdrant" in readme
         assert "memory" in readme
+
+
+# --------------------------------------------------------------------------- #
+# 11. Повторная приёмка I3-T6 (D-01/D-02): независимая проверка всех точек
+#     маппинга транспорта и порядка проверок в search_hybrid
+# --------------------------------------------------------------------------- #
+SECRET_TRANSPORT = "http://user:pass@host:6333 api_key=SECRET"
+
+
+def _assert_clean_transport_chain(error: VectorStoreUnavailableError) -> None:
+    """Ни причина, ни контекст, ни трейс не несут URL/пароль/ключ (D-02)."""
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    # Контекста нет вовсе — «скрывать» его флагом не требуется.
+    assert error.__suppress_context__ is False
+    rendered = " ".join(
+        (str(error), repr(error), "".join(traceback.format_exception(error)))
+    )
+    for secret in ("http://", "user:pass", "SECRET", "api_key", "6333"):
+        assert secret not in rendered, f"{secret!r} leaked into {rendered!r}"
+    assert "vector store is unavailable" in str(error)
+
+
+class TestTransportMappingPointsAreSanitized:
+    """Все операции, маппящие транспорт, отдают ошибку с пустой цепочкой."""
+
+    def _case(self, name: str) -> object:
+        """Готовит хранилище и вызов, падающий транспортом на нужном RPC."""
+        error = ResponseHandlingException(SECRET_TRANSPORT)
+
+        if name.startswith("ensure_collection"):
+            inner = QdrantClient(path=":memory:")
+            method = name.split("_", 2)[2]
+            if method == "get_collection":
+                # Существующая коллекция: ensure_collection идёт в _verify_schema.
+                inner.create_collection(
+                    collection_name="existing",
+                    vectors_config={
+                        DENSE_VECTOR_NAME: models.VectorParams(
+                            size=DIMENSION, distance=models.Distance.COSINE
+                        )
+                    },
+                    sparse_vectors_config={
+                        SPARSE_VECTOR_NAME: models.SparseVectorParams()
+                    },
+                )
+                store = QdrantVectorStore(
+                    _settings(QDRANT_COLLECTION="existing"),
+                    client=_FailingMethodClient(inner, method, error),
+                )
+            else:
+                store = QdrantVectorStore(
+                    _settings(), client=_FailingMethodClient(inner, method, error)
+                )
+            return store.ensure_collection
+
+        inner = QdrantClient(path=":memory:")
+        store = QdrantVectorStore(_settings(), client=inner)
+        store.ensure_collection()
+        method = {
+            "search": "query_points",
+            "search_hybrid": "query_points",
+            "delete": "delete",
+            "delete_count": "count",
+            "stats": "count",
+            "upsert": "upsert",
+        }[name]
+        store._client = _FailingMethodClient(inner, method, error)
+        calls = {
+            "search": lambda: store.search(_vector([1.0]), _filters(), top_k=5),
+            "search_hybrid": lambda: store.search_hybrid(
+                _vector([1.0]), _sparse(a=1.0), _filters(), top_k=5
+            ),
+            "delete": lambda: store.delete(_filters()),
+            "delete_count": lambda: store.delete(_filters()),
+            "stats": lambda: store.stats(_filters()),
+            "upsert": lambda: store.upsert([_point()]),
+        }
+        return calls[name]
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "search",
+            "search_hybrid",
+            "delete",
+            "delete_count",
+            "stats",
+            "upsert",
+            "ensure_collection_create_collection",
+            "ensure_collection_create_payload_index",
+            "ensure_collection_get_collection",
+        ],
+    )
+    def test_every_mapping_point_clears_exception_chain(self, name: str) -> None:
+        call = self._case(name)
+
+        with pytest.raises(VectorStoreUnavailableError) as excinfo:
+            call()
+
+        _assert_clean_transport_chain(excinfo.value)
+
+
+class TestSearchHybridCheckOrder:
+    """D-01: порядок ``check_filters → non-finite → top_k/prefetch → rrf_k → RPC``."""
+
+    def test_incomplete_scope_wins_over_invalid_rrf_k(self) -> None:
+        client = _NoRpcClient()
+        store = QdrantVectorStore(_settings(), client=client)
+
+        with pytest.raises(ConfigurationError, match="tenant_id"):
+            store.search_hybrid(
+                _vector([1.0]),
+                _sparse(a=1.0),
+                RetrievalFilters(session_id=SESSION_ID),
+                top_k=5,
+                rrf_k=0,
+            )
+
+        assert client.calls == []
+
+    def test_empty_prefetch_wins_over_invalid_rrf_k(self) -> None:
+        client = _NoRpcClient()
+        store = QdrantVectorStore(_settings(), client=client)
+
+        assert (
+            store.search_hybrid(
+                _vector([1.0]),
+                _sparse(a=1.0),
+                _filters(),
+                top_k=5,
+                prefetch=0,
+                rrf_k=-1,
+            )
+            == []
+        )
+        assert client.calls == []
