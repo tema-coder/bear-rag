@@ -189,7 +189,10 @@ class Settings(BaseSettings):
     QDRANT_TIMEOUT_S: float = 10.0
     # modifier: idf для sparse-векторов.
     QDRANT_SPARSE_IDF: bool = False
-    VECTOR_STORE: str = "qdrant"  # qdrant | memory (memory — только тесты)
+    # memory — офлайн/тесты; qdrant — реальный стенд, включается явно
+    # (``VECTOR_STORE=qdrant`` в .env). Дефолт не должен требовать живого
+    # Qdrant: composition root вызывает ensure_collection на первом запросе.
+    VECTOR_STORE: str = "memory"
 
     # --- Идентификаторы по умолчанию (A.6) --------------------------------
     DEFAULT_TENANT_ID: str = "00000000-0000-0000-0000-000000000001"

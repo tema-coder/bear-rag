@@ -23,6 +23,10 @@ docker compose --project-name rag_qdrant \
   --env-file .env -f deploy/qdrant/docker-compose.yml up -d
 ```
 
+Чтобы приложение **действительно** использовало этот контейнер, выставьте
+`VECTOR_STORE=qdrant` в корневом `.env` — дефолт `memory` (офлайн/тесты) иначе
+держит индекс в памяти процесса, и Qdrant не задействован.
+
 `--project-name rag_qdrant` обязателен: имя проекта задаёт префикс named volume,
 и без него compose создаст **другой** volume (`qdrant_qdrant_storage` вместо
 `rag_qdrant_qdrant_storage`) — оператор увидит «пустой» Qdrant (проверено

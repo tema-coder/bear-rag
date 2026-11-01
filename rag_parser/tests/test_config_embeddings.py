@@ -124,7 +124,7 @@ DEFAULTS = [
     ("QDRANT_COLLECTION", "rag_dev"),
     ("QDRANT_TIMEOUT_S", 10),
     ("QDRANT_SPARSE_IDF", False),
-    ("VECTOR_STORE", "qdrant"),
+    ("VECTOR_STORE", "memory"),
     # Идентификаторы
     ("DEFAULT_TENANT_ID", "00000000-0000-0000-0000-000000000001"),
     ("DEFAULT_SPACE_ID", "00000000-0000-0000-0000-000000000002"),
@@ -170,6 +170,24 @@ def test_env_override_is_applied(monkeypatch, make_settings):
     settings = Settings(_env_file=None)
     assert settings.QDRANT_MODE == "local"
     assert settings.QDRANT_COLLECTION == "rag_test"
+
+
+def test_vector_store_defaults_to_memory_offline(monkeypatch):
+    """Без ENV приложение работает на in-memory: Qdrant не требуется (I4 AC-6).
+
+    Дефолт ``qdrant`` ломал офлайн-контур: composition root вызывает
+    ``ensure_collection()`` на первом запросе, и каждый ``/api/*``/UI-вход
+    получал бы ``VectorStoreUnavailableError`` без запущенного сервера.
+    """
+    monkeypatch.delenv("VECTOR_STORE", raising=False)
+    settings = Settings(_env_file=None)
+
+    assert settings.VECTOR_STORE == "memory"
+
+
+def test_vector_store_qdrant_is_explicit_opt_in(make_settings):
+    """Реальный стенд включается явно — ``VECTOR_STORE=qdrant`` (или ENV)."""
+    assert make_settings(VECTOR_STORE="qdrant").VECTOR_STORE == "qdrant"
 
 
 # --------------------------------------------------------------------------- #
