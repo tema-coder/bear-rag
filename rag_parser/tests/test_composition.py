@@ -599,3 +599,38 @@ class TestSchemas:
         }
         with pytest.raises(ValidationError):
             ErrorResponse(detail="safe message")
+
+
+# --------------------------------------------------------------------------- #
+# I4-T6: отказ info() не ломает сборку графа (телеметрия — не критичный путь)
+# --------------------------------------------------------------------------- #
+class _BrokenInfoEmbedding(StubEmbeddingProvider):
+    """Провайдер, у которого ``info()`` падает с секретом в тексте."""
+
+    def info(self):  # noqa: D102 - stub
+        raise RuntimeError("http://user:pass@qdrant-host:6333 api_key=secret")
+
+
+def test_broken_provider_info_keeps_graph_and_hides_exception(monkeypatch):
+    import structlog
+
+    broken = _BrokenInfoEmbedding(settings)
+    monkeypatch.setattr(composition, "build_embedding_provider", lambda: broken)
+    monkeypatch.setattr(
+        composition, "build_sparse_encoder", lambda _settings: StubSparseEncoder(settings)
+    )
+    monkeypatch.setattr(composition, "build_reranker", lambda: StubReranker(settings))
+    monkeypatch.setattr(
+        composition, "build_vector_store", lambda _settings: InMemoryVectorStore(settings)
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        services = composition.get_services()
+
+    assert services.embedding is broken
+    events = [entry for entry in logs if entry.get("event") == "model_loaded"]
+    assert events, "model_loaded должен эмититься даже при отказе info()"
+    assert events[0]["role"] == "dense"
+    assert events[0]["loaded"] is False
+    assert events[0]["provider"] == "_BrokenInfoEmbedding"
+    assert "user:pass" not in repr(logs)

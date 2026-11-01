@@ -24,6 +24,9 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, List, Sequence
 from uuid import uuid4, uuid5
@@ -565,3 +568,85 @@ def test_argparse_error_returns_2(capsys: pytest.CaptureFixture[str]) -> None:
     assert code == 2
     assert out == ""
     assert "usage:" in err.lower()
+
+
+# --------------------------------------------------------------------------- #
+# Кейс 8 (I4-T6): QDRANT_API_KEY не попадает в stdout/stderr
+# --------------------------------------------------------------------------- #
+QDRANT_KEY = "qdrant-key-DO-NOT-LEAK-12345"
+
+
+def test_qdrant_api_key_never_reaches_output(
+    text_doc: Path,
+    stub_parse: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Даже настроенный ключ хранилища не печатается ни при успехе, ни при сбое."""
+    from pydantic import SecretStr
+
+    monkeypatch.setenv("QDRANT_API_KEY", QDRANT_KEY)
+    monkeypatch.setattr(settings, "QDRANT_API_KEY", SecretStr(QDRANT_KEY))
+
+    success = index_document.main([str(text_doc)], services=_build_services())
+    out_ok, err_ok = capsys.readouterr()
+    assert success == 0, err_ok
+    assert QDRANT_KEY not in out_ok
+    assert QDRANT_KEY not in err_ok
+
+    failure = index_document.main(
+        [str(text_doc)],
+        services=_build_services(embedding=_FailingEmbedding(settings)),
+    )
+    out_fail, err_fail = capsys.readouterr()
+    assert failure == 3
+    assert out_fail == ""
+    assert QDRANT_KEY not in out_fail
+    assert QDRANT_KEY not in err_fail
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "D-01: structlog model_loaded пишет в stdout, ломая контракт "
+        "«ровно один JSON» у реального (не инжектированного) прогона"
+    ),
+)
+def test_real_cli_stdout_is_single_json_object(docx_files, tmp_path):
+    """Ручная проба постановки: stub-ENV, реальный ``get_services()``, subprocess.
+
+    Контракт REQ-15: stdout парсится целиком как один JSON-объект. Сейчас
+    перед JSON печатаются события ``model_loaded`` (structlog по умолчанию
+    пишет в stdout), поэтому ``json.loads`` падает на втором объекте.
+    """
+    path = docx_files["docx_headings"]
+    env = {
+        **os.environ,
+        "EMBEDDING_PROVIDER": "stub",
+        "SPARSE_PROVIDER": "stub",
+        "RERANKER_PROVIDER": "stub",
+        "VECTOR_STORE": "memory",
+        "DEDOC_OUTPUT_DIR": str(tmp_path / "dedoc_output"),
+        "LOG_LEVEL": "WARNING",
+    }
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "rag_parser.scripts.index_document",
+            str(path),
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(completed.stdout)
+    assert set(payload) == {"parse", "index", "search"}
+    assert payload["index"]["indexed"] > 0
