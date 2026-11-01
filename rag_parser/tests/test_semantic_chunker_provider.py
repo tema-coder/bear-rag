@@ -188,6 +188,49 @@ def test_input_metadata_is_not_mutated():
         assert "source" not in chunk.metadata
 
 
+def test_input_metadata_cannot_override_provenance():
+    """L-01: `**extra` идёт первым — зарезервированные ключи не подменить."""
+    provider = _FakeProvider()
+    reserved = {
+        "encoder": "evil",
+        "model": "evil-model",
+        "chunker": "evil",
+        "token_count": 999,
+        "chunk_index": 999,
+        "threshold": 0.99,
+        "semantic_score": 1.0,
+        "chunk_size": 1,
+        "overlap": 1,
+        "sentences": 999,
+        "min_sentences_per_chunk": 999,
+    }
+    metadata = {"source": "doc.md", "page": 3, **reserved}
+    snapshot = dict(metadata)
+
+    chunks = SemanticChunkerRAG(chunk_size=200, threshold=0.5, provider=provider).chunk(
+        TEXT, metadata
+    )
+
+    assert chunks
+    assert metadata == snapshot, "входной metadata не должен мутироваться"
+    info = provider.info()
+    for index, chunk in enumerate(chunks):
+        assert chunk.metadata["encoder"] == info.provider
+        assert chunk.metadata["model"] == info.model_name
+        assert chunk.metadata["chunker"] == "semantic"
+        assert chunk.metadata["token_count"] == chunk.tokens
+        assert chunk.metadata["chunk_index"] == index
+        assert chunk.metadata["threshold"] == 0.5
+        assert chunk.metadata["semantic_score"] is None
+        assert chunk.metadata["chunk_size"] == 200
+        assert chunk.metadata["overlap"] == 50
+        assert chunk.metadata["sentences"] >= 1
+        assert chunk.metadata["min_sentences_per_chunk"] == 2
+        # Незарезервированные пользовательские ключи по-прежнему проходят.
+        assert chunk.metadata["page"] == 3
+
+
+
 # --------------------------------------------------------------------------- #
 # 2. Инъекция провайдера
 # --------------------------------------------------------------------------- #

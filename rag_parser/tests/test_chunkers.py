@@ -258,7 +258,12 @@ class TestSemanticChunkerRAG:
                 {},
             )
         except Exception as exc:  # noqa: BLE001 - weights may be unavailable
-            pytest.skip(f"embedding model unavailable: {exc}")
+            # L-04: только класс ошибки — без str(exc) загрузчика HF (пути
+            # кэша/HTTP-коды/идентификаторы репозитория в вывод не попадают).
+            pytest.skip(
+                "embedding model unavailable: dense "
+                f"(offline, error_class={type(exc).__name__})"
+            )
         assert_chunk_invariants(chunks)
         # Semantic chunks are sentence groups, not character fragments.
         assert all(len(chunk.text) > 10 for chunk in chunks)

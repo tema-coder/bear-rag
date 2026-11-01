@@ -46,8 +46,8 @@ def _api_key() -> str | None:
     return default_settings.QDRANT_API_KEY.get_secret_value() or None
 
 
-def _probe_server() -> tuple[QdrantClient | None, str | None]:
-    """Пробует подключиться к серверу; возвращает (client, версия) или (None, None).
+def _probe_server() -> tuple[QdrantClient | None, str | None, str | None]:
+    """Пробует подключиться к серверу; возвращает (client, версия, класс ошибки).
 
     Аналог ``qdrant_healthcheck``: один лёгкий вызов ``get_collections``.
     Любая ошибка транспорта — повод пропустить модуль, а не падать.
@@ -61,16 +61,17 @@ def _probe_server() -> tuple[QdrantClient | None, str | None]:
         )
         client.get_collections()
         version = client.get_server_version()
-    except Exception:  # noqa: BLE001 - проба доступности, причину не логируем
-        return None, None
-    return client, str(version)
+    except Exception as exc:  # noqa: BLE001 - проба доступности, причину не логируем
+        # L-03: наружу отдаём только класс ошибки, не str(exc).
+        return None, None, type(exc).__name__
+    return client, str(version), None
 
 
-_SERVER, _VERSION = _probe_server()
+_SERVER, _VERSION, _ERROR_CLASS = _probe_server()
 
 if _SERVER is None:
     pytest.skip(
-        f"Qdrant server is not reachable at {default_settings.QDRANT_URL}",
+        f"Qdrant server is not reachable (error_class={_ERROR_CLASS})",
         allow_module_level=True,
     )
 

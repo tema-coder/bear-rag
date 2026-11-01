@@ -169,8 +169,10 @@ def _probe_qdrant(settings: Settings) -> Any:
         )
         # Дешёвая проба: один вызов, без создания коллекции.
         client.get_collections()
-    except Exception:  # noqa: BLE001 - проба доступности, причину не логируем
-        pytest.skip(f"Qdrant is not reachable at {settings.QDRANT_URL}")
+    except Exception as exc:  # noqa: BLE001 - проба доступности, причину не логируем
+        # L-03: только класс ошибки; URL QDRANT_URL (возможные user:pass)
+        # и str(exc) в skip-сообщение не попадают.
+        pytest.skip(f"Qdrant is not reachable (error_class={type(exc).__name__})")
     return client
 
 

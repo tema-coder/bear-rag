@@ -137,6 +137,9 @@ class SemanticChunkerRAG(BaseChunker):
         info = self._get_provider().info()
         chunks: List[Chunk] = []
         for index, raw in enumerate(self._get_chunker().chunk(text)):
+            # Провенанс и счётчики фиксированы: `**extra` идёт ПЕРВЫМ, поэтому
+            # входной metadata не может подменить `encoder`/`model`/`chunker`/
+            # `token_count`/`chunk_index`/`threshold`/`semantic_score` (L-01).
             chunks.append(
                 Chunk(
                     index=index,
@@ -144,6 +147,7 @@ class SemanticChunkerRAG(BaseChunker):
                     tokens=raw.token_count,
                     source=source,
                     metadata={
+                        **extra,
                         "chunk_index": index,
                         "chunker": self.name,
                         "token_count": raw.token_count,
@@ -155,7 +159,6 @@ class SemanticChunkerRAG(BaseChunker):
                         "chunk_size": self.chunk_size,
                         "overlap": self.overlap,
                         "min_sentences_per_chunk": self.min_sentences_per_chunk,
-                        **extra,
                     },
                 )
             )
