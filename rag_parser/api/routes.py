@@ -1,12 +1,25 @@
 import logging
 import time
+from dataclasses import replace
 from typing import List, Optional
 from urllib.parse import quote
+from uuid import UUID
 
 import orjson
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    UploadFile,
+)
 from fastapi.responses import Response
+from pydantic import ValidationError
 
+from rag_parser.api.composition import PipelineServices, get_services
 from rag_parser.api.dependencies import (
     document_store,
     get_chunker,
@@ -15,16 +28,32 @@ from rag_parser.api.dependencies import (
     supported_extensions,
     validate_upload,
 )
+from rag_parser.api.errors import api_error
 from rag_parser.api.schemas import (
     ArchitecturalChunkResponse,
     ChunkingType,
     ChunkResponse,
+    DeleteResponse,
     ErrorResponse,
     HealthResponse,
+    INDEX_QUERY_MAX_CHARS,
+    IndexRequest,
+    IndexResponse,
+    ModelInfoResponse,
+    ModelsResponse,
     ParseResponse,
+    SESSION_ID_MAX_CHARS,
+    SearchRequest,
+    SearchResponse,
     TreeNode,
+    VectorStoreStatus,
 )
 from rag_parser.core.config import settings
+from rag_parser.core.errors import (
+    InvalidQueryError,
+    NoChunksError,
+    VectorStoreUnavailableError,
+)
 from rag_parser.core.interfaces import (
     DocumentError,
     DocumentParseError,
@@ -32,6 +61,7 @@ from rag_parser.core.interfaces import (
     ParseResult,
     UnsupportedFormatError,
 )
+from rag_parser.core.ports import ModelInfo, RetrievalFilters
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["documents"])
@@ -386,3 +416,281 @@ async def download_document(
             )
         },
     )
+
+
+# --------------------------------------------------------------------------- #
+# Векторный контур: index / search / models / delete (A.8, REQ-13/16/17)
+# --------------------------------------------------------------------------- #
+
+#: Query-параметр сессии для роутов векторного контура. Значение входит в
+#: скоуп payload и не может быть пустым/длиннее лимита схемы.
+_SESSION_QUERY = Query(
+    default=settings.DEFAULT_SESSION_ID,
+    min_length=1,
+    max_length=SESSION_ID_MAX_CHARS,
+    description="Сессия пользователя (скоуп выдачи/записи, R-5)",
+)
+
+
+def _document_uuid(document_id: str) -> UUID:
+    """Приводит id документа из пути к ``UUID`` (A.8).
+
+    Raises:
+        ApiError: строка не является UUID — 400 ``invalid_document_id``.
+            Проверка стоит до обращения к ``document_store``/хранилищу,
+            поэтому мусорный путь не даёт 500.
+    """
+    try:
+        return UUID(document_id)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise api_error(
+            400,
+            "invalid_document_id",
+            "document_id must be a valid UUID",
+        ) from exc
+
+
+def _scope(session_id: str, *, document_id: Optional[str] = None) -> RetrievalFilters:
+    """Полный скоуп запроса: session из запроса, tenant/space — только ENV.
+
+    R-5/L-04: значения tenant/space не читаются из тела и payload чанка —
+    их единственный источник здесь ``settings.DEFAULT_TENANT_ID`` /
+    ``settings.DEFAULT_SPACE_ID``.
+    """
+    return RetrievalFilters.scoped(
+        session_id,
+        settings.DEFAULT_TENANT_ID,
+        settings.DEFAULT_SPACE_ID,
+        document_id=document_id,
+    )
+
+
+def _parse_search_request(body: dict = Body(...)) -> SearchRequest:
+    """Разбирает тело ``POST /api/search`` с кодами ошибок A.8.
+
+    Pydantic-валидация сама по себе даёт ``invalid_params``. Для ошибок
+    именно поля ``query`` (пусто/длиннее ``INDEX_QUERY_MAX_CHARS``) контракт
+    A.8 требует ``invalid_query``; прочие ошибки тела (лишнее поле, границы
+    ``top_k``) остаются ``invalid_params``. Роут получает уже готовую схему,
+    поэтому не содержит ``try/except`` вокруг доменных ошибок.
+    """
+    try:
+        return SearchRequest.model_validate(body)
+    except ValidationError as exc:
+        errors = exc.errors()
+        only_query = bool(errors) and all(
+            isinstance(error.get("loc"), tuple)
+            and error["loc"]
+            and error["loc"][0] == "query"
+            for error in errors
+        )
+        if only_query:
+            raise InvalidQueryError(
+                f"query must be between 1 and {INDEX_QUERY_MAX_CHARS} characters"
+            ) from exc
+        raise api_error(
+            400, "invalid_params", "Invalid request parameters"
+        ) from exc
+
+
+def _model_info_response(info: ModelInfo) -> ModelInfoResponse:
+    """``ModelInfo`` (ports) -> схема A.8 без ручного перекладывания в роуте."""
+    return ModelInfoResponse(
+        role=info.role,
+        provider=info.provider,
+        model_name=info.model_name,
+        revision=info.revision,
+        dimension=info.dimension,
+        device=info.device,
+        dtype=info.dtype,
+        max_tokens=info.max_tokens,
+        loaded=info.loaded,
+    )
+
+
+def _store_status(stats) -> VectorStoreStatus:
+    """``IndexStats`` -> статус подключённого хранилища (REQ-16)."""
+    return VectorStoreStatus(
+        collection=stats.collection,
+        connected=True,
+        points=stats.points,
+        dimension=stats.dimension,
+        sparse=stats.sparse,
+        distance=stats.distance,
+        error=None,
+    )
+
+
+def _disconnected_status(error: str) -> VectorStoreStatus:
+    """Статус недоступного хранилища: это статус, а не 5xx (REQ-16)."""
+    return VectorStoreStatus(
+        collection=settings.QDRANT_COLLECTION,
+        connected=False,
+        points=0,
+        dimension=None,
+        sparse=None,
+        distance=None,
+        error=error,
+    )
+
+
+@router.post(
+    "/index/{document_id}",
+    response_model=IndexResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+        503: {"model": ErrorResponse},
+    },
+)
+async def index_document(
+    document_id: str,
+    body: Optional[IndexRequest] = Body(default=None),
+    services: PipelineServices = Depends(get_services),
+) -> IndexResponse:
+    """Индексирует ранее загруженный документ (A.8, REQ-13).
+
+    Документ берётся из ``document_store`` (его наполняет ``POST /api/parse``),
+    чанки восстанавливаются из ``chunk.to_dict()`` и маппятся в архитектурные
+    ``Chunk`` с сохранением порядка. Скоуп записи — только ``session_id`` из
+    тела + tenant/space из ENV (R-5).
+    """
+    from rag_parser.chunkers.chunk_mapper import (
+        map_internal_to_architectural_chunk,
+    )
+    from rag_parser.core.retrieval import chunks_from_dicts
+
+    request = body if body is not None else IndexRequest()
+    document_uuid = _document_uuid(document_id)
+    document = document_store.get(document_id)
+    if document is None:
+        raise api_error(
+            404,
+            "not_found",
+            f"Document {document_id} not found",
+        )
+
+    internal_chunks = chunks_from_dicts(document.get("chunks") or [])
+    if not internal_chunks:
+        raise NoChunksError(f"document {document_id!r} has no chunks")
+
+    architectural_chunks = [
+        map_internal_to_architectural_chunk(
+            chunk,
+            document_id=document_uuid,
+            document_version=request.document_version,
+            sequence=chunk.index,
+        )
+        for chunk in internal_chunks
+    ]
+    # Строка документа в payload/сравнении — нормализованный UUID: путь может
+    # прийти как 32-hex (BaseParser), а маппер и хранилище сравнивают UUID.
+    result = services.indexer.execute(
+        document_id=str(document_uuid),
+        chunks=architectural_chunks,
+        session_id=request.session_id,
+        filename=document.get("filename") or "",
+        mime_type=document.get("mime_type"),
+        document_version=request.document_version,
+    )
+    # A.8: в ответе document_id — строка ровно как в пути.
+    return IndexResponse.from_result(replace(result, document_id=document_id))
+
+
+@router.post(
+    "/search",
+    response_model=SearchResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        503: {"model": ErrorResponse},
+    },
+)
+async def search_documents(
+    request: SearchRequest = Depends(_parse_search_request),
+    services: PipelineServices = Depends(get_services),
+) -> SearchResponse:
+    """Гибридный поиск в скоупе сессии (A.8, REQ-13).
+
+    Скоуп: ``session_id`` из тела запроса, tenant/space — из ENV (R-5).
+    Доменные ошибки (``InvalidQueryError``/``VectorStoreUnavailableError``/
+    ``ModelUnavailableError``) не ловятся здесь — их мапит
+    :mod:`rag_parser.api.errors`.
+    """
+    filters = _scope(
+        request.session_id,
+        document_id=request.document_id,
+    )
+    result = services.searcher.execute(
+        request.query,
+        filters,
+        top_k=request.top_k,
+        prefetch=request.prefetch,
+        use_rerank=request.rerank,
+    )
+    # Текст хитов усекается до TREE_TEXT_PREVIEW_LEN внутри схемы (A.8).
+    return SearchResponse.from_result(result)
+
+
+@router.get("/models", response_model=ModelsResponse)
+async def models(
+    session_id: str = _SESSION_QUERY,
+    services: PipelineServices = Depends(get_services),
+) -> ModelsResponse:
+    """Метаданные моделей и статус хранилища (A.8, REQ-16).
+
+    Веса не загружаются: вызывается только ``info()`` провайдеров. Отказ
+    хранилища — это статус (``connected=false``, HTTP 200), а не 5xx.
+    """
+    filters = _scope(session_id)
+    try:
+        stats = services.store.stats(filters)
+    except (VectorStoreUnavailableError, RuntimeError) as exc:
+        # В тело уходит только класс исключения: URL/ключ/str(exc) — нет.
+        failed = _disconnected_status(type(exc).__name__)
+        vector_store_status = failed
+        index_status = failed
+    else:
+        connected = _store_status(stats)
+        vector_store_status = connected
+        index_status = connected
+
+    rerank_info = (
+        _model_info_response(services.reranker.info())
+        if services.reranker is not None
+        else None
+    )
+    return ModelsResponse(
+        embedding=_model_info_response(services.embedding.info()),
+        sparse=_model_info_response(services.sparse.info()),
+        rerank=rerank_info,
+        vector_store=vector_store_status,
+        index=index_status,
+    )
+
+
+@router.delete("/index/{document_id}", response_model=DeleteResponse)
+async def delete_document(
+    document_id: str,
+    session_id: str = _SESSION_QUERY,
+    services: PipelineServices = Depends(get_services),
+) -> DeleteResponse:
+    """Удаляет точки документа в скоупе сессии (A.8).
+
+    ``document_id`` берётся **только** из пути; ``session_id`` — из запроса,
+    tenant/space — из ENV (R-5). Чужая сессия не затрагивает точки исходной.
+    """
+    document_uuid = _document_uuid(document_id)
+    deleted = services.store.delete(
+        _scope(session_id, document_id=str(document_uuid))
+    )
+    return DeleteResponse(deleted=deleted)
+
+
+@router.delete("/index", response_model=DeleteResponse)
+async def delete_session(
+    session_id: str = _SESSION_QUERY,
+    services: PipelineServices = Depends(get_services),
+) -> DeleteResponse:
+    """Удаляет все точки сессии (A.8); скоуп — только из запроса/ENV (R-5)."""
+    deleted = services.store.delete(_scope(session_id))
+    return DeleteResponse(deleted=deleted)

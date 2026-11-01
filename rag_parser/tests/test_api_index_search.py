@@ -1,0 +1,455 @@
+"""HTTP-тесты векторного контура: index/search/models/delete (A.8, I4-T2).
+
+Все проверки offline: ``httpx.AsyncClient`` + ``ASGITransport``,
+``app.dependency_overrides[get_services]`` на ``PipelineServices`` из
+stub-провайдеров и :class:`InMemoryVectorStore`. Сеть, веса и Qdrant не
+используются.
+
+Покрываемые кейсы постановки:
+
+1. индексация + идемпотентность AC-2;
+2. 404 ``not_found`` / 400 ``no_chunks``;
+3. поиск, усечение текста, ``invalid_query`` и лишнее поле;
+4. 503 ``qdrant_unavailable`` без текста исключения;
+5. 503 ``model_unavailable`` без ``str(exc)``;
+6. ``/api/models`` без загрузки весов и ``connected=false`` при отказе store;
+7. удаление и изоляция сессий (R-5);
+8. невалидный UUID в пути.
+"""
+
+from __future__ import annotations
+
+from typing import Dict, List, Optional
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from rag_parser.api.composition import PipelineServices, get_services
+from rag_parser.api.dependencies import document_store
+from rag_parser.application.index_document import IndexDocumentService
+from rag_parser.application.search import SearchService
+from rag_parser.core.config import settings
+from rag_parser.core.errors import ModelUnavailableError, VectorStoreUnavailableError
+from rag_parser.core.ports import RetrievalFilters
+from rag_parser.infrastructure.embeddings.qwen3.stub import StubEmbeddingProvider
+from rag_parser.infrastructure.rerank.qwen3.stub import StubReranker
+from rag_parser.infrastructure.sparse.stub import StubSparseEncoder
+from rag_parser.infrastructure.vector_store import InMemoryVectorStore
+from rag_parser.main import app
+
+pytestmark = pytest.mark.asyncio
+
+#: Длинный текст: гарантированно больше ``TREE_TEXT_PREVIEW_LEN`` (30).
+LONG_TEXT = "Очень длинный текст документа про машинное обучение и поиск"
+
+
+# --------------------------------------------------------------------------- #
+# Stub-окружение
+# --------------------------------------------------------------------------- #
+
+
+class _FailingEmbedding(StubEmbeddingProvider):
+    """Провайдер, падающий при батчевой индексации (кейс 5)."""
+
+    def embed_batch(self, texts):
+        raise ModelUnavailableError(
+            "CUDA OOM: do-not-leak-in-body",
+            role="dense",
+            model_name="qwen3",
+        )
+
+
+class _UnavailableSearchStore(InMemoryVectorStore):
+    """Хранилище, недоступное на поиске (кейс 4)."""
+
+    def search_hybrid(self, *args, **kwargs):
+        raise VectorStoreUnavailableError(
+            "http://qdrant-secret:6333 key=do-not-leak-in-body"
+        )
+
+
+class _UnavailableStatsStore(InMemoryVectorStore):
+    """Хранилище, падающее на ``stats`` (кейс 6)."""
+
+    def stats(self, filters):
+        raise RuntimeError("http://qdrant-secret:6333 key=do-not-leak-in-body")
+
+
+def _build_services(
+    *,
+    store: Optional[InMemoryVectorStore] = None,
+    embedding=None,
+) -> PipelineServices:
+    actual_store = store if store is not None else InMemoryVectorStore(settings)
+    actual_store.ensure_collection()
+    actual_embedding = (
+        embedding if embedding is not None else StubEmbeddingProvider(settings)
+    )
+    sparse = StubSparseEncoder(settings)
+    reranker = StubReranker(settings)
+    return PipelineServices(
+        settings=settings,
+        embedding=actual_embedding,
+        sparse=sparse,
+        reranker=reranker,
+        store=actual_store,
+        indexer=IndexDocumentService(actual_embedding, sparse, actual_store, settings),
+        searcher=SearchService(
+            actual_embedding, sparse, reranker, actual_store, settings
+        ),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_state():
+    """Чистые document_store и dependency_overrides до/после каждого теста."""
+    app.dependency_overrides.clear()
+    document_store.clear()
+    yield
+    app.dependency_overrides.clear()
+    document_store.clear()
+
+
+@pytest.fixture
+def services() -> PipelineServices:
+    return _build_services()
+
+
+@pytest.fixture
+def api(services: PipelineServices) -> PipelineServices:
+    """Подменяет composition root на offline-граф."""
+    app.dependency_overrides[get_services] = lambda: services
+    return services
+
+
+def _install(custom: PipelineServices) -> PipelineServices:
+    """Устанавливает произвольный граф (для отказных сценариев)."""
+    app.dependency_overrides[get_services] = lambda: custom
+    return custom
+
+
+def _client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    )
+
+
+def _scope(session_id: str = settings.DEFAULT_SESSION_ID) -> RetrievalFilters:
+    return RetrievalFilters.scoped(
+        session_id,
+        settings.DEFAULT_TENANT_ID,
+        settings.DEFAULT_SPACE_ID,
+    )
+
+
+def _chunk(index: int, text: str = LONG_TEXT) -> Dict[str, object]:
+    return {
+        "index": index,
+        "text": text,
+        "tokens": len(text.split()),
+        "source": "doc.txt",
+        "metadata": {"chunk_type": "text"},
+        "text_for_embedding": None,
+        "breadcrumb": None,
+        "parent_id": None,
+        "chunk_order": index,
+    }
+
+
+def _add_document(
+    document_id: str,
+    chunks: List[Dict[str, object]],
+) -> Dict[str, object]:
+    document = {
+        "document_id": document_id,
+        "filename": "doc.txt",
+        "format": "txt",
+        "markdown": "\n\n".join(str(chunk["text"]) for chunk in chunks),
+        "metadata": {},
+        "chunks": chunks,
+        "tree": None,
+    }
+    document_store.add(document)
+    return document
+
+
+def _assert_error(response: httpx.Response, status: int, code: str) -> dict:
+    assert response.status_code == status, response.text
+    body = response.json()
+    assert set(body) == {"detail", "error"}
+    assert body["error"] == code
+    assert "Traceback" not in response.text
+    return body
+
+
+# --------------------------------------------------------------------------- #
+# 1. Индексация и идемпотентность (AC-2)
+# --------------------------------------------------------------------------- #
+
+
+async def test_index_returns_schema_and_reindex_is_idempotent(api):
+    document_id = str(uuid4())
+    _add_document(document_id, [_chunk(0), _chunk(1)])
+
+    async with _client() as client:
+        first = await client.post(f"/api/index/{document_id}", json={})
+        assert first.status_code == 200, first.text
+        first_body = first.json()
+        assert set(first_body) == {
+            "document_id",
+            "session_id",
+            "collection",
+            "indexed",
+            "deleted",
+            "embedded_batches",
+            "sparse_batches",
+            "duration_ms",
+        }
+        assert first_body["document_id"] == document_id
+        assert first_body["indexed"] == 2
+        assert first_body["deleted"] == 0
+        assert first_body["embedded_batches"] == 1
+        points_after_first = api.store.stats(_scope()).points
+        assert points_after_first == 2
+
+        second = await client.post(f"/api/index/{document_id}", json={})
+        assert second.status_code == 200, second.text
+        second_body = second.json()
+        assert second_body["indexed"] == 2
+        assert second_body["deleted"] == 2
+        assert api.store.stats(_scope()).points == points_after_first
+
+
+async def test_index_uses_session_scope_only_from_request(api):
+    document_id = str(uuid4())
+    _add_document(document_id, [_chunk(0)])
+
+    async with _client() as client:
+        response = await client.post(
+            f"/api/index/{document_id}", json={"session_id": "session-1"}
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["session_id"] == "session-1"
+
+    assert api.store.stats(_scope("session-1")).points == 1
+    assert api.store.stats(_scope("session-2")).points == 0
+
+
+# --------------------------------------------------------------------------- #
+# 2. 404 not_found / 400 no_chunks
+# --------------------------------------------------------------------------- #
+
+
+async def test_index_unknown_document_returns_not_found(api):
+    missing = str(uuid4())
+    async with _client() as client:
+        response = await client.post(f"/api/index/{missing}", json={})
+    body = _assert_error(response, 404, "not_found")
+    assert missing in body["detail"]
+
+
+async def test_index_document_without_chunks_returns_no_chunks(api):
+    document_id = str(uuid4())
+    _add_document(document_id, [])
+    async with _client() as client:
+        response = await client.post(f"/api/index/{document_id}", json={})
+    body = _assert_error(response, 400, "no_chunks")
+    assert "chunk" in body["detail"].lower()
+
+
+# --------------------------------------------------------------------------- #
+# 3. Поиск и валидация запроса
+# --------------------------------------------------------------------------- #
+
+
+async def test_search_returns_sorted_truncated_hits_with_timings(api):
+    document_id = str(uuid4())
+    _add_document(
+        document_id,
+        [
+            _chunk(0, LONG_TEXT + " номер один"),
+            _chunk(1, LONG_TEXT + " номер два"),
+        ],
+    )
+    async with _client() as client:
+        await client.post(f"/api/index/{document_id}", json={})
+        response = await client.post(
+            "/api/search",
+            json={"query": "машинное обучение", "top_k": 10},
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["hits"], "ожидались хиты в in-memory хранилище"
+    scores = [hit["score"] for hit in body["hits"]]
+    assert scores == sorted(scores, reverse=True)
+    for hit in body["hits"]:
+        assert len(hit["text"]) <= settings.TREE_TEXT_PREVIEW_LEN
+    assert set(body["timings"]) == {
+        "embedding_ms",
+        "sparse_ms",
+        "search_ms",
+        "rerank_ms",
+        "total_ms",
+    }
+
+
+@pytest.mark.parametrize("query", ["", " ", "x" * 2001])
+async def test_search_invalid_query_returns_invalid_query(api, query):
+    async with _client() as client:
+        response = await client.post("/api/search", json={"query": query})
+    _assert_error(response, 400, "invalid_query")
+
+
+async def test_search_rejects_extra_field(api):
+    async with _client() as client:
+        response = await client.post(
+            "/api/search", json={"query": "x", "unexpected": 1}
+        )
+    _assert_error(response, 400, "invalid_params")
+
+
+# --------------------------------------------------------------------------- #
+# 4-5. Отказы хранилища и модели
+# --------------------------------------------------------------------------- #
+
+
+async def test_search_store_unavailable_maps_to_qdrant_unavailable():
+    custom = _install(_build_services(store=_UnavailableSearchStore(settings)))
+    document_id = str(uuid4())
+    _add_document(document_id, [_chunk(0)])
+    async with _client() as client:
+        # Индексация проходит: падает только поиск.
+        indexed = await client.post(f"/api/index/{document_id}", json={})
+        assert indexed.status_code == 200, indexed.text
+        response = await client.post("/api/search", json={"query": "текст"})
+
+    body = _assert_error(response, 503, "qdrant_unavailable")
+    assert "qdrant-secret" not in body["detail"]
+    assert "do-not-leak-in-body" not in response.text
+    assert custom.store is not None
+
+
+async def test_index_model_unavailable_maps_to_model_unavailable():
+    custom = _install(_build_services(embedding=_FailingEmbedding(settings)))
+    document_id = str(uuid4())
+    _add_document(document_id, [_chunk(0)])
+    async with _client() as client:
+        response = await client.post(f"/api/index/{document_id}", json={})
+
+    body = _assert_error(response, 503, "model_unavailable")
+    assert "qwen3" in body["detail"]
+    assert "dense" in body["detail"]
+    assert "do-not-leak-in-body" not in response.text
+    assert custom.store.stats(_scope()).points == 0
+
+
+# --------------------------------------------------------------------------- #
+# 6. /api/models
+# --------------------------------------------------------------------------- #
+
+
+async def test_models_reports_info_and_store_status(api):
+    async with _client() as client:
+        response = await client.get("/api/models")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    embedding = body["embedding"]
+    assert embedding["role"] == "dense"
+    assert embedding["model_name"]
+    assert embedding["dimension"] == settings.EMBEDDING_DIM
+    assert embedding["device"] == "cpu"
+    assert embedding["dtype"] == "float32"
+    assert embedding["loaded"] is True
+    assert body["sparse"]["role"] == "sparse"
+    assert body["rerank"]["role"] == "rerank"
+    assert body["vector_store"]["connected"] is True
+    assert body["vector_store"]["collection"] == settings.QDRANT_COLLECTION
+    assert body["vector_store"]["points"] == 0
+    assert body["index"] == body["vector_store"]
+
+
+async def test_models_store_failure_is_status_not_5xx():
+    _install(_build_services(store=_UnavailableStatsStore(settings)))
+    async with _client() as client:
+        response = await client.get("/api/models")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["vector_store"]["connected"] is False
+    assert body["vector_store"]["error"] == "RuntimeError"
+    assert body["index"]["connected"] is False
+    assert "qdrant-secret" not in response.text
+    assert "do-not-leak-in-body" not in response.text
+
+
+async def test_models_invalid_scope_maps_to_configuration_error(api):
+    async with _client() as client:
+        response = await client.get("/api/models", params={"session_id": " "})
+    _assert_error(response, 500, "configuration_error")
+
+
+# --------------------------------------------------------------------------- #
+# 7. Удаление и изоляция сессий (R-5)
+# --------------------------------------------------------------------------- #
+
+
+async def test_delete_scoped_to_requested_session(api):
+    document_id = str(uuid4())
+    _add_document(document_id, [_chunk(0), _chunk(1)])
+    async with _client() as client:
+        indexed = await client.post(
+            f"/api/index/{document_id}", json={"session_id": "session-1"}
+        )
+        assert indexed.status_code == 200, indexed.text
+
+        foreign = await client.delete(
+            f"/api/index/{document_id}", params={"session_id": "session-2"}
+        )
+        assert foreign.status_code == 200
+        assert foreign.json() == {"deleted": 0}
+        assert api.store.stats(_scope("session-1")).points == 2
+
+        foreign_all = await client.delete(
+            "/api/index", params={"session_id": "session-2"}
+        )
+        assert foreign_all.json() == {"deleted": 0}
+        assert api.store.stats(_scope("session-1")).points == 2
+
+        own = await client.delete(
+            f"/api/index/{document_id}", params={"session_id": "session-1"}
+        )
+        assert own.status_code == 200
+        assert own.json() == {"deleted": 2}
+        assert api.store.stats(_scope("session-1")).points == 0
+
+
+async def test_delete_whole_session(api):
+    document_id = str(uuid4())
+    _add_document(document_id, [_chunk(0), _chunk(1)])
+    async with _client() as client:
+        await client.post(
+            f"/api/index/{document_id}", json={"session_id": "session-1"}
+        )
+        response = await client.delete(
+            "/api/index", params={"session_id": "session-1"}
+        )
+    assert response.status_code == 200
+    assert response.json() == {"deleted": 2}
+    assert api.store.stats(_scope("session-1")).points == 0
+
+
+# --------------------------------------------------------------------------- #
+# 8. Невалидный UUID в пути
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("method", ["post", "delete"])
+async def test_invalid_document_id_in_path_returns_400(api, method):
+    async with _client() as client:
+        if method == "post":
+            response = await client.post("/api/index/not-a-uuid", json={})
+        else:
+            response = await client.delete("/api/index/not-a-uuid")
+    _assert_error(response, 400, "invalid_document_id")

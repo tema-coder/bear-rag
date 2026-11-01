@@ -12,6 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from rag_parser.api.dependencies import supported_extensions
+from rag_parser.api.errors import register_exception_handlers
 from rag_parser.api.routes import router
 from rag_parser.core.config import settings
 
@@ -50,6 +51,9 @@ app = FastAPI(
         "с опциональным чанкингом."
     ),
 )
+
+# A.8/REQ-17: доменные ошибки векторного контура -> {"detail", "error"}.
+register_exception_handlers(app)
 
 
 @app.middleware("http")
