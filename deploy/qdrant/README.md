@@ -15,19 +15,34 @@ deploy/scripts/qdrant.sh logs
 deploy/scripts/qdrant.sh down      # named volume сохраняется
 ```
 
-Прямой запуск без скрипта тоже возможен, но **обязательно с корневым `.env`**:
+Прямой запуск без скрипта тоже возможен, но **с явным именем проекта** (и с
+`--env-file`, если значения должны прийти из корневого `.env`):
 
 ```bash
-docker compose --env-file .env -f deploy/qdrant/docker-compose.yml up -d
+docker compose --project-name rag_qdrant \
+  --env-file .env -f deploy/qdrant/docker-compose.yml up -d
 ```
+
+`--project-name rag_qdrant` обязателен: имя проекта задаёт префикс named volume,
+и без него compose создаст **другой** volume (`qdrant_qdrant_storage` вместо
+`rag_qdrant_qdrant_storage`) — оператор увидит «пустой» Qdrant (проверено
+рендером, D-02).
 
 `--env-file` нужен только для интерполяции `${…}` в compose-файле (I3-T3c):
 compose-файл **не объявляет env-файлов** (блока `env_file` нет), поэтому в
 окружение контейнера попадает только `QDRANT__SERVICE__API_KEY` из блока
 `environment:`. Без флага интерполяция берёт окружение шелла и `${…:-}`-дефолты,
 и контейнер поднимется **без аутентификации** (security-I3-T3, L-01).
-`qdrant.sh` добавляет флаг автоматически, если файл существует
-(переопределяется через `ENV_FILE`); при отсутствии файла флаг опускается.
+`qdrant.sh` добавляет флаги автоматически, если файлы существуют
+(переопределяются через `ENV_FILE` / `OVERRIDE_ENV_FILE`); при отсутствии файла
+флаг опускается. Если нужен локальный оверрайд, добавьте второй флаг — в
+compose при совпадении имён побеждает **последний** файл:
+
+```bash
+docker compose --project-name rag_qdrant \
+  --env-file .env --env-file deploy/qdrant/.env \
+  -f deploy/qdrant/docker-compose.yml up -d
+```
 
 ## Порты: только loopback (security-I3-T3, M-01)
 
@@ -43,7 +58,8 @@ ports:
 
 Внешний доступ — только осознанно и одновременно:
 
-1. `QDRANT_HOST_BIND=0.0.0.0` (в окружении или корневом `.env`);
+1. `QDRANT_HOST_BIND=0.0.0.0` (в окружении, корневом `.env` или
+   `deploy/qdrant/.env`);
 2. непустой `QDRANT_API_KEY`;
 3. TLS-терминация на прокси (сам Qdrant здесь без TLS).
 
@@ -53,15 +69,32 @@ ports:
 
 ## Ключ и `.env`
 
-`QDRANT_API_KEY` передаётся в контейнер как `QDRANT__SERVICE__API_KEY`.
-Источники (первый найденный «непустой» побеждает):
+`QDRANT_API_KEY` передаётся в контейнер как `QDRANT__SERVICE__API_KEY` по
+вложенному дефолту compose:
 
-1. окружение шелла (`export QDRANT_API_KEY=...`);
-2. корневой `.env` (`ENV_FILE`, по умолчанию `<repo>/.env`) — его читает
-   pydantic `Settings`, и его же `qdrant.sh` подставляет в compose через
-   `--env-file` (только интерполяция, см. ниже);
-3. `deploy/qdrant/.env` — локальный оверрайд, учитывается `qdrant.sh check`
-   при определении состояния ключа.
+```yaml
+QDRANT__SERVICE__API_KEY: ${QDRANT__SERVICE__API_KEY:-${QDRANT_API_KEY:-}}
+```
+
+Поэтому приоритет источников такой (D-01; `qdrant.sh check` считает ровно так
+же, как рендерит compose):
+
+1. имя `QDRANT__SERVICE__API_KEY` важнее короткого `QDRANT_API_KEY`: короткое
+   читается только если полное имя пусто;
+2. для каждого имени: окружение шелла → `deploy/qdrant/.env` (локальный
+   оверрайд, передаётся **вторым** `--env-file`, поэтому перекрывает корневой)
+   → корневой `.env` (`ENV_FILE`, по умолчанию `<repo>/.env`). Заданная в
+   шелле переменная перекрывает файлы даже пустым значением: compose проверяет
+   наличие имени, а не непустоту;
+3. пусто во всех источниках = локальный режим без аутентификации.
+
+`check` печатает только `api key: set` / `api key: not set`, а источники —
+строками `env file:` / `env file (override):`. Значение ключа не выводится
+никогда (ни целиком, ни частями).
+
+`status`/health-check — отдельный контур: pydantic `Settings` читает
+`QDRANT_URL`/`QDRANT_API_KEY` из окружения и **корневого** `.env` (cwd — корень
+репозитория); `deploy/qdrant/.env` клиентом не читается.
 
 Сервис **не** объявляет env-файлов (блока `env_file` нет, I3-T3c): раньше
 `env_file: ../../.env` пробрасывал в контейнер Qdrant **весь** корневой `.env`,

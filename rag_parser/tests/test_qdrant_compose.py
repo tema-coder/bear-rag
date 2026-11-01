@@ -304,8 +304,10 @@ def test_script_supports_required_subcommands() -> None:
 def test_all_compose_invocations_go_through_env_file_args() -> None:
     """п.2: единственная точка вызова compose — ``compose()`` с ``COMPOSE_ARGS``.
 
-    ``COMPOSE_ARGS`` содержит ``--env-file``, когда корневой ``.env`` существует;
-    прямых вызовов `docker compose` в обход него нет (кроме ``version``).
+    ``COMPOSE_ARGS`` содержит ``--env-file`` для корневого ``.env`` и для
+    локального оверрайда ``deploy/qdrant/.env`` (D-01: второй флаг перекрывает
+    первый, как и в compose); прямых вызовов `docker compose` в обход него нет
+    (кроме ``version``).
     """
     code = "\n".join(
         line
@@ -315,6 +317,7 @@ def test_all_compose_invocations_go_through_env_file_args() -> None:
 
     assert 'COMPOSE_ARGS=(--project-name "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}")' in code
     assert 'COMPOSE_ARGS+=(--env-file "${ENV_FILE}")' in code
+    assert 'COMPOSE_ARGS+=(--env-file "${OVERRIDE_ENV_FILE}")' in code
     assert 'docker compose "${COMPOSE_ARGS[@]}" "$@"' in code
 
     calls = [line.strip() for line in code.splitlines() if "docker compose" in line]
@@ -333,22 +336,212 @@ def test_script_help_exits_zero_without_docker() -> None:
     assert "up|down|status|logs|check" in result.stdout
 
 
+def _copy_script_tree(tmp_path: Path) -> Path:
+    """Копия ``deploy/`` в ``tmp_path``: ``REPO_ROOT`` скрипта = ``tmp_path``.
+
+    Так ``check`` не увидит реальные ``deploy/qdrant/.env`` и корневой ``.env``
+    разработчика (D-01: локальный оверрайд — реальный источник, проверять его
+    можно только в изолированном дереве).
+    """
+    script = tmp_path / "deploy" / "scripts" / "qdrant.sh"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+    script.chmod(0o755)
+
+    compose = tmp_path / "deploy" / "qdrant" / "docker-compose.yml"
+    compose.parent.mkdir(parents=True, exist_ok=True)
+    compose.write_text(COMPOSE_FILE.read_text(encoding="utf-8"), encoding="utf-8")
+    return script
+
+
+_CHECK_ENV_BLOCKLIST = {
+    "QDRANT_API_KEY",
+    "QDRANT__SERVICE__API_KEY",
+    "QDRANT_HOST_BIND",
+    "ENV_FILE",
+    "OVERRIDE_ENV_FILE",
+}
+
+
 def _run_check(tmp_path: Path, env: dict) -> subprocess.CompletedProcess:
-    """``check`` не требует docker/Python и не читает cwd."""
+    """``check`` не требует docker/Python и не читает cwd (изолированное дерево)."""
+    script = _copy_script_tree(tmp_path)
     clean_env = {
-        key: value
-        for key, value in os.environ.items()
-        if key not in {"QDRANT_API_KEY", "QDRANT_HOST_BIND", "ENV_FILE"}
+        key: value for key, value in os.environ.items() if key not in _CHECK_ENV_BLOCKLIST
     }
     clean_env.update(env)
     return subprocess.run(
-        ["bash", str(SCRIPT), "check"],
+        ["bash", str(script), "check"],
         capture_output=True,
         text=True,
         timeout=60,
         cwd=str(tmp_path),
         env=clean_env,
     )
+
+
+def _script_compose_args(tmp_path: Path) -> list[str]:
+    """Те же глобальные флаги, что собирает ``qdrant.sh`` (``COMPOSE_ARGS``)."""
+    args = [
+        "--project-name",
+        "rag_qdrant",
+        "-f",
+        str(tmp_path / "deploy" / "qdrant" / "docker-compose.yml"),
+    ]
+    for env_file in (tmp_path / ".env", tmp_path / "deploy" / "qdrant" / ".env"):
+        if env_file.is_file():
+            args.extend(["--env-file", str(env_file)])
+    return args
+
+
+def _render_with_script_args(
+    tmp_path: Path, env: dict
+) -> subprocess.CompletedProcess:
+    """``docker compose config`` с теми же args/env, что у скрипта (D-01)."""
+    clean_env = {
+        key: value for key, value in os.environ.items() if key not in _CHECK_ENV_BLOCKLIST
+    }
+    clean_env.update(env)
+    return subprocess.run(
+        ["docker", "compose", *_script_compose_args(tmp_path), "config", "--format", "json"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=str(tmp_path),
+        env=clean_env,
+    )
+
+
+def test_check_reads_host_bind_from_env_file(tmp_path: Path) -> None:
+    """D-01 (1): ``QDRANT_HOST_BIND`` из env-файла, а не только из окружения."""
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("QDRANT_HOST_BIND=0.0.0.0\n", encoding="utf-8")
+
+    result = _run_check(tmp_path, {})
+
+    assert result.returncode == 0, result.stderr
+    assert "host bind: 0.0.0.0" in result.stdout
+    assert "api key: not set" in result.stdout
+    assert "warning:" in result.stderr
+    assert "0.0.0.0" in result.stderr
+
+
+def test_check_reads_full_api_key_name(tmp_path: Path) -> None:
+    """D-01 (3): ``QDRANT__SERVICE__API_KEY`` — имя из ``environment:`` compose."""
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(f"QDRANT__SERVICE__API_KEY={TEST_KEY}\n", encoding="utf-8")
+
+    result = _run_check(tmp_path, {})
+
+    assert result.returncode == 0, result.stderr
+    assert "api key: set" in result.stdout
+    assert TEST_KEY not in result.stdout + result.stderr
+
+
+def test_check_honours_local_override_env_file(tmp_path: Path) -> None:
+    """D-01 (2): ``deploy/qdrant/.env`` — реальный оверрайд (второй ``--env-file``)."""
+    (tmp_path / ".env").write_text("QDRANT_HOST_BIND=127.0.0.1\n", encoding="utf-8")
+    override = tmp_path / "deploy" / "qdrant" / ".env"
+    override.parent.mkdir(parents=True, exist_ok=True)
+    override.write_text(f'QDRANT_API_KEY="{TEST_KEY}"\n', encoding="utf-8")
+
+    result = _run_check(tmp_path, {})
+
+    assert result.returncode == 0, result.stderr
+    assert "api key: set" in result.stdout
+    assert "env file (override):" in result.stdout
+    assert TEST_KEY not in result.stdout + result.stderr
+
+
+def test_check_treats_set_but_empty_shell_key_as_empty(tmp_path: Path) -> None:
+    """Compose проверяет наличие: пустая ENV-переменная перекрывает файл."""
+    (tmp_path / ".env").write_text(f"QDRANT_API_KEY={TEST_KEY}\n", encoding="utf-8")
+
+    result = _run_check(tmp_path, {"QDRANT_API_KEY": ""})
+
+    assert result.returncode == 0, result.stderr
+    assert "api key: not set" in result.stdout
+    assert TEST_KEY not in result.stdout + result.stderr
+
+
+@requires_docker
+@pytest.mark.parametrize(
+    ("shell_env", "root_env", "override_env"),
+    [
+        ({}, None, None),
+        ({}, "QDRANT_HOST_BIND=0.0.0.0\n", None),
+        ({}, f"QDRANT_API_KEY={TEST_KEY}\n", None),
+        ({}, f"QDRANT__SERVICE__API_KEY={TEST_KEY}\n", None),
+        ({}, f'QDRANT_HOST_BIND="0.0.0.0"\r\nQDRANT_API_KEY={TEST_KEY}\r\n', None),
+        ({}, "", f"QDRANT_API_KEY={TEST_KEY}\n"),
+        ({}, "QDRANT_API_KEY=FAKE-root-key\n", f"QDRANT_API_KEY={TEST_KEY}\n"),
+        ({}, "QDRANT_API_KEY=FAKE-root-key\n", f"QDRANT__SERVICE__API_KEY={TEST_KEY}\n"),
+        ({"QDRANT__SERVICE__API_KEY": TEST_KEY}, "", None),
+        ({"QDRANT_API_KEY": TEST_KEY}, "", None),
+        ({"QDRANT_API_KEY": ""}, f"QDRANT_API_KEY={TEST_KEY}\n", ""),
+        (
+            {"QDRANT__SERVICE__API_KEY": ""},
+            "",
+            f"QDRANT_API_KEY={TEST_KEY}\n",
+        ),
+        ({"QDRANT_HOST_BIND": "0.0.0.0"}, "", None),
+    ],
+    ids=[
+        "nothing",
+        "host-bind-in-root",
+        "short-key-in-root",
+        "long-key-in-root",
+        "quoted-crlf-root",
+        "key-only-in-override",
+        "override-wins",
+        "long-beats-short",
+        "long-key-in-shell",
+        "short-key-in-shell",
+        "shell-empty-short",
+        "shell-empty-long-falls-back",
+        "host-bind-in-shell",
+    ],
+)
+def test_check_matches_compose_render(
+    tmp_path: Path, shell_env: dict, root_env: str | None, override_env: str | None
+) -> None:
+    """D-01 (инвариант): ``check`` == рендер ``compose config`` для тех же args.
+
+    Сравниваются только состояния (``set/not set``, ``host bind``), значения
+    ключа наружу не печатаются ни скриптом, ни тестом.
+    """
+    if root_env is not None:
+        (tmp_path / ".env").write_text(root_env, encoding="utf-8")
+    if override_env is not None:
+        override = tmp_path / "deploy" / "qdrant" / ".env"
+        override.parent.mkdir(parents=True, exist_ok=True)
+        override.write_text(override_env, encoding="utf-8")
+
+    check = _run_check(tmp_path, shell_env)
+    render = _render_with_script_args(tmp_path, shell_env)
+
+    assert check.returncode == 0, check.stderr
+    assert render.returncode == 0, render.stderr
+
+    rendered = json.loads(render.stdout)["services"]["qdrant"]
+    rendered_key = rendered["environment"]["QDRANT__SERVICE__API_KEY"]
+    rendered_binds = {port.get("host_ip") for port in rendered["ports"]}
+
+    check_state = "set" if "api key: set" in check.stdout else "not set"
+    assert check_state == ("set" if rendered_key else "not set"), check.stdout
+
+    host_bind = next(
+        line.split(": ", 1)[1] for line in check.stdout.splitlines() if line.startswith("host bind: ")
+    )
+    assert rendered_binds == {host_bind}, (check.stdout, rendered_binds)
+
+    open_to_network = bool(rendered_binds - {"127.0.0.1", "localhost", "::1"})
+    assert ("warning:" in check.stderr) == (
+        open_to_network and rendered_key == ""
+    ), check.stderr
+
+    for secret in (TEST_KEY, "FAKE-root-key"):
+        assert secret not in check.stdout + check.stderr
 
 
 def test_check_reports_key_set_without_printing_value(tmp_path: Path) -> None:
