@@ -54,6 +54,7 @@ A6_ENV_KEYS = (
     "SEARCH_TOP_K",
     "RRF_K",
     "QDRANT_MODE",
+    "QDRANT_LOCAL_PATH",
     "QDRANT_URL",
     "QDRANT_API_KEY",
     "QDRANT_COLLECTION",
@@ -118,6 +119,7 @@ DEFAULTS = [
     ("RRF_K", 60),
     # Qdrant / store
     ("QDRANT_MODE", "server"),
+    ("QDRANT_LOCAL_PATH", ""),
     ("QDRANT_URL", "http://localhost:6333"),
     ("QDRANT_COLLECTION", "rag_dev"),
     ("QDRANT_TIMEOUT_S", 10),

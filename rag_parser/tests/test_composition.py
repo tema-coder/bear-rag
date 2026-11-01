@@ -242,13 +242,24 @@ class TestBuildVectorStore:
         assert isinstance(store, InMemoryVectorStore)
         assert store.dimension == 8
 
-    def test_qdrant_is_not_available_yet(self, monkeypatch):
+    def test_qdrant_local_mode_builds_qdrant_store(self, monkeypatch):
+        """``VECTOR_STORE=qdrant`` + ``QDRANT_MODE=local`` → реальный адаптер.
+
+        Docker/сеть не нужны: клиент local-mode. ``ensure_collection`` здесь
+        **не** вызывается (F-2: только composition root).
+        """
+        from rag_parser.infrastructure.vector_store.qdrant import QdrantVectorStore
+
         monkeypatch.setattr(settings, "VECTOR_STORE", "qdrant")
-        with pytest.raises(ConfigurationError) as excinfo:
-            build_vector_store()
-        assert str(excinfo.value) == (
-            "VECTOR_STORE=qdrant is not available yet (I3-T2)"
+        store = build_vector_store(
+            _memory_settings(
+                VECTOR_STORE="qdrant",
+                QDRANT_MODE="local",
+                QDRANT_LOCAL_PATH="",
+            )
         )
+        assert isinstance(store, QdrantVectorStore)
+        assert store.dimension == 8
 
     @pytest.mark.parametrize("value", ["nonsense", "", "Memory", "redis"])
     def test_unknown_value_is_rejected_without_fallback(self, value, monkeypatch):
