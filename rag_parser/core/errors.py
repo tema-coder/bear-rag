@@ -17,6 +17,7 @@ from typing import Optional
 __all__ = [
     "ConfigurationError",
     "ModelUnavailableError",
+    "NoChunksError",
     "VectorStoreUnavailableError",
 ]
 
@@ -49,6 +50,16 @@ class ModelUnavailableError(RuntimeError):
         super().__init__(message)
         self.role = role
         self.model_name = model_name
+
+
+class NoChunksError(RuntimeError):
+    """Нечего индексировать: у документа нет чанков.
+
+    Поднимается use case-ом ``IndexDocumentService`` **до** любых побочных
+    эффектов (ничего не удаляется и не пишется). API-слой (I4) мапит эту
+    ошибку в ``400`` с кодом ``no_chunks``; текст сообщения не содержит
+    содержимого документа (REQ-19).
+    """
 
 
 class VectorStoreUnavailableError(RuntimeError):
