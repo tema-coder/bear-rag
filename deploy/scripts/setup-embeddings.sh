@@ -9,11 +9,13 @@
 #   2) ML-стек из rag_parser/requirements-embeddings.txt под constraints.txt;
 #   3) явный пин numpy==1.26.4;
 #   4) chonkie==1.7.0 без зависимостей (он и тянет numpy>=2);
-#   5) smoke-проверка фактических версий.
+#   5) прогрев токенайзера tiktoken cl100k_base (M-01: offline-first, opt-in);
+#   6) smoke-проверка фактических версий и наличия BPE-файла (без сети).
 #
 # Режимы:
-#   install        (по умолчанию) — установка + smoke;
-#   --check-only   — только smoke без установки (exit 1 при дрейфе numpy).
+#   install        (по умолчанию) — установка + прогрев + smoke;
+#   --check-only   — только smoke без установки (exit 1 при дрейфе numpy или
+#                    отсутствии локального BPE-файла tiktoken).
 #                    Если torch собран не как `+cpu`, печатается WARNING и
 #                    exit 0 (нестрогий режим: сборка может быть осознанным
 #                    выбором для CUDA-хоста).
@@ -41,9 +43,11 @@ usage() {
     cat <<'USAGE'
 Usage: setup-embeddings.sh [install|--check-only] [--python PATH]
 
-  install        install CPU torch, ML stack, pin numpy==1.26.4, chonkie --no-deps
-  --check-only   smoke-test installed versions without touching the network;
-                 warning (exit 0) if torch is not a `+cpu` build
+  install        install CPU torch, ML stack, pin numpy==1.26.4, chonkie --no-deps,
+                 warm the tiktoken encoding (offline-first)
+  --check-only   smoke-test installed versions and the local tiktoken cache
+                 without touching the network; warning (exit 0) if torch is not
+                 a `+cpu` build
   --python PATH  interpreter to use (default: $PYTHON or `python`)
   -h, --help     show this help
 USAGE
@@ -81,31 +85,53 @@ done
 smoke_check() {
     # Версии печатаются, numpy сверяется с рабочим значением. HF-токены сюда
     # не передаются и не печатаются: проверка не ходит в сеть.
-    "$PYTHON" - <<'PY'
+    REPO_ROOT="${REPO_ROOT}" "$PYTHON" - <<'PY'
+import os
 import sys
 
 import numpy
+
+sys.path.insert(0, os.environ["REPO_ROOT"])
 
 print(f"python {sys.version.split()[0]}")
 print(f"numpy {numpy.__version__}")
 
 missing = []
 versions = {}
-for module_name in ("torch", "transformers", "chonkie"):
+for module_name in ("torch", "transformers", "chonkie", "tokie"):
     try:
         module = __import__(module_name)
     except Exception as exc:  # noqa: BLE001 - smoke сообщает причину и падает
-        missing.append(f"{module_name}: {exc}")
+        missing.append(f"{module_name}: {type(exc).__name__}")
         continue
-    version = str(getattr(module, "__version__", "unknown"))
-    versions[module_name] = version
-    print(f"{module_name} {version}")
+    try:
+        from importlib.metadata import version as _distribution_version
+
+        value = _distribution_version(module_name)
+    except Exception:  # noqa: BLE001 - у tokie нет __version__
+        value = str(getattr(module, "__version__", "unknown"))
+    versions[module_name] = value
+    print(f"{module_name} {value}")
 
 if missing:
     print("ОШИБКА: ML-стек неполный:", file=sys.stderr)
     for item in missing:
         print(f"  - {item}", file=sys.stderr)
     raise SystemExit(1)
+
+# M-01 (security-I5-T5): проверяем локальный кэш/вендор tiktoken, НЕ скачивая.
+from rag_parser.chunkers.tokenization import find_cached_encoding
+
+cached = find_cached_encoding()
+if cached is None:
+    print(
+        "ОШИБКА: BPE-файл tiktoken cl100k_base не найден "
+        "(TIKTOKEN_CACHE_DIR/DATA_GYM_CACHE_DIR/вендор); "
+        "offline-гарантия нарушена, запустите install",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+print(f"tiktoken cl100k_base cached: {cached}")
 
 # R-3 (I2-T7b): эксплуатируется CPU-сборка `+cpu`; CUDA-сборка — это
 # другой билд и ~2.5 ГБ nvidia-*. Нестрогий режим: WARNING, exit 0.
@@ -154,6 +180,12 @@ echo "==> pinning numpy==1.26.4 (B4/M-03)"
 
 echo "==> installing chonkie==1.7.0 without deps (it requires numpy>=2)"
 "$PYTHON" -m pip install --no-deps "chonkie==1.7.0"
+
+# M-01: прогреваем кодировку. explicit opt-in разрешает скачивание, но при
+# вендоренном файле (rag_parser/chunkers/data/tiktoken) сеть не нужна.
+echo "==> warming tiktoken cl100k_base (offline-first, explicit opt-in)"
+TIKTOKEN_ALLOW_DOWNLOAD=1 PYTHONPATH="${REPO_ROOT}" "$PYTHON" -c \
+    "from rag_parser.chunkers.tokenization import ensure_encoding; ensure_encoding('cl100k_base')"
 
 echo "==> smoke check"
 smoke_check

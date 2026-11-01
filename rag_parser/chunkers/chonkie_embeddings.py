@@ -17,10 +17,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, List, Sequence
 
 import numpy as np
-import tiktoken
 from chonkie import BaseEmbeddings
 from chonkie.tokenizer import AutoTokenizer
 
+from rag_parser.chunkers.tokenization import ensure_encoding
 from rag_parser.core.errors import ConfigurationError
 from rag_parser.core.ports import EmbeddingProvider
 
@@ -38,7 +38,11 @@ _TOKENIZER_CACHE: "AutoTokenizer | None" = None
 
 
 def _shared_tokenizer() -> "AutoTokenizer":
-    """Возвращает общий ``TiktokenAutoTokenizer`` (RISK-11).
+    """Возвращает общий ``TiktokenAutoTokenizer`` (RISK-11, M-01).
+
+    Кодировка берётся через :func:`~rag_parser.chunkers.tokenization.ensure_encoding`:
+    по умолчанию сеть не используется (вендоренный BPE-файл), а холодный
+    кэш без ``TIKTOKEN_ALLOW_DOWNLOAD=1`` даёт ``ModelUnavailableError``.
 
     Returns:
         Токенайзер с ``count_tokens_batch``/``encode``/``decode``.
@@ -46,7 +50,7 @@ def _shared_tokenizer() -> "AutoTokenizer":
     global _TOKENIZER_CACHE
     tokenizer = _TOKENIZER_CACHE
     if tokenizer is None:
-        tokenizer = AutoTokenizer(tiktoken.get_encoding(_TOKENIZER_ENCODING))
+        tokenizer = AutoTokenizer(ensure_encoding(_TOKENIZER_ENCODING))
         _TOKENIZER_CACHE = tokenizer
     return tokenizer
 

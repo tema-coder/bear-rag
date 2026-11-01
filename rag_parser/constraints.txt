@@ -41,6 +41,9 @@ transformers<6
 sentence-transformers<7
 tiktoken<1
 chonkie<2
+# L-02 (security-I5-T5): chonkie ставится --no-deps, tokie импортируется
+# chonkie.tokenizer.AutoTokenizer безусловно — пин верхней/нижней границы.
+tokie>=0.1.4,<0.2
 
 # --- Валидация / настройки (FastAPI-стек уже на pydantic 2.13.x) ---
 pydantic<3

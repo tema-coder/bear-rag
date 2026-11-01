@@ -25,7 +25,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "deploy" / "scripts" / "setup-embeddings.sh"
 
-ML_MODULES = ("numpy", "torch", "transformers", "chonkie")
+ML_MODULES = ("numpy", "torch", "transformers", "chonkie", "tokie")
 
 
 def _expected_environment() -> bool:
@@ -64,7 +64,8 @@ def test_check_only_reports_versions_without_install() -> None:
 
     assert result.returncode == 0, result.stderr
     assert "numpy 1.26.4" in result.stdout
-    for module_name in ("torch", "transformers", "chonkie"):
+    for module_name in ("torch", "transformers", "chonkie", "tokie"):
         assert any(
             line.startswith(f"{module_name} ") for line in result.stdout.splitlines()
         ), result.stdout
+    assert "tiktoken cl100k_base cached:" in result.stdout

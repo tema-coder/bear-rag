@@ -135,6 +135,9 @@ tiktoken==0.7.0
 # chonkie 1.7.0 (решение B4): в 1.7 удалён get_tokenizer_or_token_counter,
 # реализация I5 использует get_tokenizer().
 chonkie>=1.7,<2
+# L-02 (security-I5-T5): chonkie.tokenizer.AutoTokenizer безусловно импортирует
+# tokie (жёсткая зависимость), но chonkie ставится --no-deps — пин обязателен.
+tokie>=0.1.4,<0.2
 sentence-transformers>=6,<7
 
 # ============================================================

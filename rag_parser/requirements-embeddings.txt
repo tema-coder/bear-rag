@@ -24,6 +24,9 @@ transformers>=5,<6
 sentence-transformers>=6,<7
 tiktoken==0.7.0
 chonkie>=1.7,<2
+# L-02 (security-I5-T5): chonkie ставится --no-deps, а
+# chonkie.tokenizer.AutoTokenizer безусловно импортирует tokie.
+tokie>=0.1.4,<0.2
 numpy<3
 # I3-T2: клиент Qdrant (векторное хранилище). Пин точный: `query_points` —
 # единственный вход с 1.16 (search/NamedVector удалены), верхняя граница
