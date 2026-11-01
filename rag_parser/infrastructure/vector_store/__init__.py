@@ -10,7 +10,9 @@
   валидация скоупа/фильтров/payload для всех бэкендов (M-01, L-03);
 * :func:`fuse_rrf` — единственная реализация RRF (A.5);
 * :class:`InMemoryVectorStore` — реализация порта ``VectorStore`` без
-  внешних зависимостей (REQ-10).
+  внешних зависимостей (REQ-10);
+* :func:`build_vector_store` — выбор бэкенда по ``VECTOR_STORE``
+  (``memory``; ``qdrant``/иное — ``ConfigurationError`` без fallback).
 
 Импорт пакета не тянет ``torch``/``transformers``/``numpy``/``qdrant_client``:
 всё, что импортируется здесь, — stdlib и ``rag_parser.core`` (TECH-9, AC-6).
@@ -40,6 +42,8 @@ from rag_parser.infrastructure.vector_store.schema import (
     missing_required_keys,
 )
 
+from rag_parser.infrastructure.vector_store.factory import build_vector_store
+
 __all__ = [
     "DENSE_VECTOR_NAME",
     "DEFAULT_RRF_K",
@@ -53,6 +57,7 @@ __all__ = [
     "SPARSE_VECTOR_NAME",
     "CollectionSpec",
     "InMemoryVectorStore",
+    "build_vector_store",
     "check_filters",
     "check_payload",
     "collection_spec",
