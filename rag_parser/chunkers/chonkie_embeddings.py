@@ -20,9 +20,9 @@ import numpy as np
 from chonkie import BaseEmbeddings
 from chonkie.tokenizer import AutoTokenizer
 
-from rag_parser.chunkers.tokenization import ensure_encoding
 from rag_parser.core.errors import ConfigurationError
 from rag_parser.core.ports import EmbeddingProvider
+from rag_parser.core.tokenization import ensure_encoding
 
 if TYPE_CHECKING:  # pragma: no cover - только для аннотаций
     from chonkie.tokenizer import TokenizerProtocol

@@ -42,9 +42,20 @@ ENCODING_NAME = "cl100k_base"
 
 @lru_cache(maxsize=1)
 def _get_encoding() -> Any:
-    """BPE-словарь ``cl100k_base``: один объект на процесс (ленивая загрузка)."""
+    """BPE-словарь ``cl100k_base``: один объект на процесс (ленивая загрузка).
+
+    Загрузка идёт через :func:`rag_parser.core.tokenization.ensure_encoding`
+    (M-02): по умолчанию без сети (вендоренный BPE), холодный кэш без
+    ``TIKTOKEN_ALLOW_DOWNLOAD=1`` → доменная ``ModelUnavailableError``.
+    Непредвиденные ошибки транспорта/загрузки мапятся в неё же, чтобы
+    request-path не отдавал сырое исключение.
+    """
+    from rag_parser.core.tokenization import ensure_encoding
+
     try:
-        import tiktoken
+        return ensure_encoding(ENCODING_NAME)
+    except ModelUnavailableError:
+        raise
     except ImportError as exc:  # pragma: no cover - зависит от окружения
         raise ModelUnavailableError(
             "tiktoken is required for SPARSE_PROVIDER=lexical; "
@@ -52,7 +63,13 @@ def _get_encoding() -> Any:
             role=_SPARSE_ROLE,
             model_name=f"tiktoken:{ENCODING_NAME}",
         ) from exc
-    return tiktoken.get_encoding(ENCODING_NAME)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ModelUnavailableError(
+            f"tiktoken encoding {ENCODING_NAME} is unavailable "
+            "for SPARSE_PROVIDER=lexical",
+            role=_SPARSE_ROLE,
+            model_name=f"tiktoken:{ENCODING_NAME}",
+        ) from exc
 
 
 class LexicalSparseEncoder(SparseEncoder):

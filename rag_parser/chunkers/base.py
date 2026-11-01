@@ -2,8 +2,8 @@ from typing import Dict
 
 import tiktoken
 
-from rag_parser.chunkers.tokenization import ensure_encoding
 from rag_parser.core.interfaces import BaseChunker, Chunk
+from rag_parser.core.tokenization import ensure_encoding
 
 ENCODING_NAME = "cl100k_base"
 _ENCODINGS: Dict[str, tiktoken.Encoding] = {}

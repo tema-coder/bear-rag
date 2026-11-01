@@ -14,7 +14,16 @@
    работает при пустом ``TIKTOKEN_CACHE_DIR``: построение адаптера сеть не
    трогает;
 6. диагностические helpers (``encoding_cache_path``/``find_cached_encoding``)
-   и отказ для неизвестной кодировки — тоже без сети.
+   и отказ для неизвестной кодировки — тоже без сети;
+7. ``SPARSE_PROVIDER=lexical`` (``LexicalSparseEncoder.encode``) использует
+   тот же ``ensure_encoding``: пустой кэш + ``read_file`` → ``AssertionError``
+   → работает из вендора, сеть не вызвана (M-02);
+8. повреждённый вендоренный BPE (sha256 не совпал) → ``ModelUnavailableError``,
+   файл не удалён и ``read_file`` не вызван (L-06);
+9. корневой ``.gitattributes`` запрещает CRLF-конверсию для каталога BPE
+   (``-text``), иначе checkout ломает sha256;
+10. ошибки загрузки в lexical (нет кэша/``ImportError``/``OSError``) всегда
+    превращаются в доменную ``ModelUnavailableError`` без ``str(exc)``.
 
 Ни один тест не ходит в сеть: вместо загрузки подменяется
 ``tiktoken.load.read_file``, а реестр кодировок очищается, чтобы кэш
@@ -24,6 +33,7 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 from typing import List, Sequence
 
 import pytest
@@ -37,13 +47,15 @@ from rag_parser.chunkers.tokenization import (
     VENDORED_CACHE_DIR,
     ensure_encoding,
 )
+from rag_parser.core import tokenization as core_tokenization
 from rag_parser.core.errors import ConfigurationError, ModelUnavailableError
 from rag_parser.core.ports import EmbeddingProvider, ModelInfo
 
 ENCODING = "cl100k_base"
 VENDORED_FILE = VENDORED_CACHE_DIR / hashlib.sha1(
-    ENCODING_URLS[ENCODING].encode("utf-8")
+    ENCODING_URLS[ENCODING].encode("utf-8"), usedforsecurity=False
 ).hexdigest()
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _forbid_network(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -137,7 +149,7 @@ def test_missing_cache_without_opt_in_raises_without_network(
 ) -> None:
     empty_vendored = tmp_path / "empty-vendored"
     empty_vendored.mkdir()
-    monkeypatch.setattr(tokenization, "VENDORED_CACHE_DIR", empty_vendored)
+    monkeypatch.setattr(core_tokenization, "VENDORED_CACHE_DIR", empty_vendored)
     _cold_caches(monkeypatch)
     _forbid_network(monkeypatch)
 
@@ -165,7 +177,7 @@ def test_opt_in_download_writes_into_cache(monkeypatch, tmp_path) -> None:
     cache_dir.mkdir()
     empty_vendored = tmp_path / "empty-vendored"
     empty_vendored.mkdir()
-    monkeypatch.setattr(tokenization, "VENDORED_CACHE_DIR", empty_vendored)
+    monkeypatch.setattr(core_tokenization, "VENDORED_CACHE_DIR", empty_vendored)
     monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache_dir))
     monkeypatch.delenv("DATA_GYM_CACHE_DIR", raising=False)
     monkeypatch.setenv("TIKTOKEN_ALLOW_DOWNLOAD", "1")
@@ -228,3 +240,153 @@ def test_cache_path_helpers_and_unknown_encoding(offline_environment) -> None:
         tokenization.encoding_cache_path("o200k_base")
     with pytest.raises(ConfigurationError):
         ensure_encoding("o200k_base")
+
+
+# --------------------------------------------------------------------------- #
+# 7. M-02: SPARSE_PROVIDER=lexical идёт через ensure_encoding (без сети)
+# --------------------------------------------------------------------------- #
+def test_lexical_sparse_encoder_encodes_offline(monkeypatch, empty_cache_dir) -> None:
+    from rag_parser.infrastructure.sparse import lexical
+
+    _cold_caches(monkeypatch)
+    lexical._get_encoding.cache_clear()
+    _forbid_network(monkeypatch)
+
+    vector = lexical.LexicalSparseEncoder().encode("a b")
+
+    encoding = ensure_encoding(ENCODING)
+    expected_ids = encoding.encode("a b", disallowed_special=())
+    assert vector.indices == tuple(sorted(set(expected_ids)))
+    assert all(value > 0 for value in vector.values)
+    assert lexical._get_encoding() is encoding
+    # Пустой пользовательский каталог не стал источником: взят вендор.
+    assert core_tokenization.encoding_cache_dir() == VENDORED_CACHE_DIR
+
+
+# --------------------------------------------------------------------------- #
+# 8. L-06: повреждённый вендоренный BPE → доменная ошибка, без сети и удаления
+# --------------------------------------------------------------------------- #
+def test_corrupted_vendored_bpe_raises_without_network(
+    monkeypatch, empty_cache_dir, tmp_path
+) -> None:
+    corrupted_dir = tmp_path / "corrupted-vendored"
+    corrupted_dir.mkdir()
+    corrupted = corrupted_dir / VENDORED_FILE.name
+    payload = bytearray(VENDORED_FILE.read_bytes())
+    payload[0] = ord("A") if payload[0] != ord("A") else ord("B")
+    corrupted.write_bytes(bytes(payload))
+    snapshot = corrupted.read_bytes()
+
+    monkeypatch.setattr(core_tokenization, "VENDORED_CACHE_DIR", corrupted_dir)
+    _cold_caches(monkeypatch)
+    _forbid_network(monkeypatch)
+
+    with pytest.raises(ModelUnavailableError) as excinfo:
+        ensure_encoding(ENCODING)
+
+    message = str(excinfo.value)
+    assert message == "vendored tiktoken BPE is corrupted"
+    assert "http" not in message
+    assert "9b5ad71b" not in message
+    # Файл не удалён и не перезаписан, сеть не вызывалась (read_file → AssertionError).
+    assert corrupted.is_file()
+    assert corrupted.read_bytes() == snapshot
+
+
+# --------------------------------------------------------------------------- #
+# 9. L-06: .gitattributes запрещает CRLF-конверсию для BPE
+# --------------------------------------------------------------------------- #
+def test_gitattributes_disables_crlf_for_bpe() -> None:
+    attributes = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
+    rules = {
+        line.strip()
+        for line in attributes.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+
+    assert "rag_parser/chunkers/data/tiktoken/* -text" in rules
+    assert "*.tiktoken -text" in rules
+    # Байты вендора — без CR (иначе tiktoken перезагрузил бы файл из сети).
+    assert b"\r" not in VENDORED_FILE.read_bytes()
+
+
+def test_unreadable_vendored_bpe_raises_domain_error(
+    monkeypatch, empty_cache_dir
+) -> None:
+    """L-06: ошибка чтения при сверке sha256 → та же доменная ошибка."""
+
+    def _broken(path: Path) -> str:
+        raise OSError("read failure")
+
+    monkeypatch.setattr(core_tokenization, "_sha256", _broken)
+    _cold_caches(monkeypatch)
+    _forbid_network(monkeypatch)
+
+    with pytest.raises(ModelUnavailableError) as excinfo:
+        ensure_encoding(ENCODING)
+
+    assert str(excinfo.value) == "vendored tiktoken BPE is corrupted"
+
+
+# --------------------------------------------------------------------------- #
+# 10. M-02: ошибки загрузки в lexical мапятся в доменную
+# --------------------------------------------------------------------------- #
+def test_lexical_propagates_domain_error_when_encoding_unavailable(
+    monkeypatch, empty_cache_dir, tmp_path
+) -> None:
+    from rag_parser.infrastructure.sparse import lexical
+
+    empty_vendored = tmp_path / "no-vendor"
+    empty_vendored.mkdir()
+    monkeypatch.setattr(core_tokenization, "VENDORED_CACHE_DIR", empty_vendored)
+    lexical._get_encoding.cache_clear()
+    _forbid_network(monkeypatch)
+
+    with pytest.raises(ModelUnavailableError) as excinfo:
+        lexical.LexicalSparseEncoder().encode("a b")
+
+    message = str(excinfo.value)
+    assert "not cached" in message
+    assert "http" not in message
+
+
+def test_lexical_maps_import_error_to_model_unavailable(monkeypatch) -> None:
+    """M-02: ``ImportError`` tiktoken → доменная ошибка с role/model_name."""
+
+    def _missing(name: str):
+        raise ImportError("blocked")
+
+    from rag_parser.infrastructure.sparse import lexical
+
+    monkeypatch.setattr(core_tokenization, "ensure_encoding", _missing)
+    lexical._get_encoding.cache_clear()
+
+    with pytest.raises(ModelUnavailableError) as excinfo:
+        lexical._get_encoding()
+
+    assert excinfo.value.role == "sparse"
+    assert excinfo.value.model_name == "tiktoken:cl100k_base"
+    assert "tiktoken is required" in str(excinfo.value)
+
+
+def test_lexical_maps_transport_error_to_model_unavailable(monkeypatch) -> None:
+    """M-02: ``OSError``/``ValueError``→ доменная ошибка без ``str(exc)``."""
+
+    def _broken(name: str):
+        raise OSError("network down at http://internal.example")
+
+    from rag_parser.infrastructure.sparse import lexical
+
+    monkeypatch.setattr(core_tokenization, "ensure_encoding", _broken)
+    lexical._get_encoding.cache_clear()
+
+    with pytest.raises(ModelUnavailableError) as excinfo:
+        lexical._get_encoding()
+
+    message = str(excinfo.value)
+    assert "is unavailable for SPARSE_PROVIDER=lexical" in message
+    assert "http" not in message
+    assert "network down" not in message
+    assert excinfo.value.role == "sparse"
+
+
