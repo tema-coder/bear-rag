@@ -235,10 +235,6 @@ def test_process_keeps_document_store_bounded(tmp_path, monkeypatch, docx_files)
 HEAVY_MODULES = ("torch", "transformers", "numpy", "qdrant_client")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="D-02: app -> api.dependencies -> chunkers/__init__ -> chonkie тянет numpy",
-)
 def test_import_app_does_not_pull_heavy_modules():
     """REQ-24/TECH-9: импорт Streamlit-приложения не поднимает тяжёлые библиотеки."""
     code = (

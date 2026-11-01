@@ -164,6 +164,16 @@ class DocumentStore:
         with self._lock:
             return self._items.get(document_id)
 
+    def snapshot(self) -> list[Dict[str, Any]]:
+        """Копия документов хранилища в порядке добавления (S-1).
+
+        Публичный read-only снимок: наружу не уходят ни ``_items``, ни лок,
+        ни ссылки на внутренние dict — каждый элемент копируется. Вызывающий
+        может свободно менять результат, состояние хранилища не изменится.
+        """
+        with self._lock:
+            return [dict(item) for item in self._items.values()]
+
     def clear(self) -> None:
         with self._lock:
             self._items.clear()

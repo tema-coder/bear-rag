@@ -759,6 +759,16 @@ def test_render_delete_whole_session_and_search_only_document(monkeypatch, fake_
     assert services.store.stats(_scope(SESSION_ID)).points == 0
 
 
+def test_list_documents_store_without_snapshot_returns_empty():
+    """S-1: хранилище без публичного ``snapshot`` не читается через приватные поля."""
+
+    class _OnlyGet:
+        def get(self, document_id):
+            return None
+
+    assert tab.list_documents(_OnlyGet()) == []
+
+
 def test_documents_snapshot_supports_stores_with_snapshot_method():
     class _WithSnapshot:
         def __init__(self, items):

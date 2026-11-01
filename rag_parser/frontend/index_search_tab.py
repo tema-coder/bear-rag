@@ -78,10 +78,17 @@ _MESSAGES = {
 
 
 class DocumentSource(Protocol):
-    """Минимум ``DocumentStore``, нужный вкладке (только чтение)."""
+    """Минимум ``DocumentStore``, нужный вкладке (только чтение).
+
+    ``snapshot`` — публичный снимок документов (S-1): вкладка не читает
+    приватные ``_items``/``_lock`` хранилища.
+    """
 
     def get(self, document_id: str) -> Mapping[str, Any] | None:
         """Документ по id или ``None``."""
+
+    def snapshot(self) -> Sequence[Mapping[str, Any]]:
+        """Копия документов в порядке добавления."""
 
 
 @dataclass(frozen=True)
@@ -113,24 +120,18 @@ def _default_document_store() -> Any:
 
 
 def _documents(store: Any) -> tuple[Mapping[str, Any], ...]:
-    """Снимок документов хранилища (только чтение, без мутации).
+    """Публичный снимок документов хранилища (только чтение, без мутации).
 
-    ``DocumentStore`` — in-memory MVP без публичного листинга, поэтому
-    используется его внутренний ``OrderedDict`` под тем же локом. Каждый
-    элемент копируется в новый dict: вызывающий не может изменить состояние
-    хранилища, а списки чанков только читаются.
+    Используется :meth:`DocumentStore.snapshot` (S-1): приватные ``_items``/
+    ``_lock`` не читаются. Тестовые фейки предоставляют тот же метод
+    (:class:`DocumentSource`); хранилище без ``snapshot`` даёт пустой список.
+    Каждый элемент копируется в новый dict — вызывающий не может изменить
+    состояние хранилища.
     """
     snapshot = getattr(store, "snapshot", None)
-    if callable(snapshot):
-        return tuple(dict(item) for item in snapshot())
-    items = getattr(store, "_items", None)
-    if items is None:  # pragma: no cover - не DocumentStore
+    if not callable(snapshot):
         return ()
-    lock = getattr(store, "_lock", None)
-    if lock is None:  # pragma: no cover - хранилище без лока
-        return tuple(dict(item) for item in items.values())
-    with lock:
-        return tuple(dict(item) for item in items.values())
+    return tuple(dict(item) for item in snapshot())
 
 
 def _tenant_scope(services: PipelineServices) -> tuple[str, str]:

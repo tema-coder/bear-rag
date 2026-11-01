@@ -682,3 +682,21 @@ class TestParentAndOrder:
         chunk = Chunk(index=0, text="x", tokens=1, source="s")
         assert chunk.parent_id is None
         assert chunk.chunk_order == 0
+
+
+class TestLazyPackageExports:
+    """D-04: подпакет грузит чанкеры лениво (PEP 562), не тянет chonkie."""
+
+    def test_public_names_resolve_lazily_and_are_cached(self):
+        import rag_parser.chunkers as chunkers
+
+        assert chunkers.HybridRagChunker is HybridRagChunker
+        assert "HybridRagChunker" in chunkers.__dict__
+        assert chunkers.TokenChunkerRAG is TokenChunkerRAG
+        assert "TokenChunkerRAG" in dir(chunkers)
+
+    def test_unknown_attribute_raises(self):
+        import rag_parser.chunkers as chunkers
+
+        with pytest.raises(AttributeError):
+            chunkers.NotAChunker

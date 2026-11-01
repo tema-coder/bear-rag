@@ -1,6 +1,5 @@
 import asyncio
 import json
-from pathlib import Path
 
 import httpx
 import pytest
@@ -647,6 +646,21 @@ class TestDependenciesUnit:
         assert len(store) == 2
         store.clear()
         assert len(store) == 0
+
+    def test_document_store_snapshot_is_a_copy(self):
+        """S-1: публичный снимок не отдаёт приватные поля и не мутируется."""
+        store = DocumentStore(max_items=2)
+        store.add({"document_id": "one", "markdown": "a"})
+        store.add({"document_id": "two", "markdown": "b"})
+
+        snapshot = store.snapshot()
+        assert [item["document_id"] for item in snapshot] == ["one", "two"]
+
+        snapshot[0]["markdown"] = "changed"
+        snapshot.append({"document_id": "three"})
+        assert store.get("one")["markdown"] == "a"
+        assert len(store) == 2
+        assert isinstance(store.snapshot(), list)
 
 
 class TestAsyncClient:
