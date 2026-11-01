@@ -35,7 +35,10 @@ def _normalized_tokens(text: str) -> List[str]:
 
 
 class StubSparseEncoder(SparseEncoder):
-    """Детерминированный sparse-энкодер по ``sha256`` токенов."""
+    """Детерминированный sparse-энкодер по ``sha256`` токенов.
+
+    Асимметричного query-пути нет — ``encode_query == encode`` (порт ``SparseEncoder``).
+    """
 
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self._settings = settings if settings is not None else default_settings

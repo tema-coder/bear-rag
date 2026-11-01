@@ -171,6 +171,10 @@ class NeuralSparseEncoder(SparseEncoder):
     def encode_query(self, text: str) -> SparseVector:
         """Официальный query-энкодер OpenSearch: статический ``idf.json``.
 
+        Переопределяет дефолт порта :meth:`SparseEncoder.encode_query`
+        (сигнатура и тип совпадают): для ``neural_sparse`` результат
+        асимметричен документному ``encode``.
+
         Для ``splade`` асимметричных весов запроса нет — используется
         обычный forward-путь.
         """

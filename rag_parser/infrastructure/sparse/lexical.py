@@ -56,7 +56,10 @@ def _get_encoding() -> Any:
 
 
 class LexicalSparseEncoder(SparseEncoder):
-    """Офлайн-энкодер на BPE-токенах; веса ``1 + log(tf)``."""
+    """Офлайн-энкодер на BPE-токенах; веса ``1 + log(tf)``.
+
+    Асимметричного query-пути нет — ``encode_query == encode`` (порт ``SparseEncoder``).
+    """
 
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self._settings = settings if settings is not None else default_settings

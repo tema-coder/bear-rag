@@ -38,7 +38,7 @@ from rag_parser.core.config import (
     Settings,
 )
 from rag_parser.core.errors import ConfigurationError, ModelUnavailableError
-from rag_parser.core.ports import SparseVector
+from rag_parser.core.ports import SparseEncoder, SparseVector
 from rag_parser.infrastructure.sparse import (
     LexicalSparseEncoder,
     NeuralSparseEncoder,
@@ -195,6 +195,15 @@ class TestStubSparseEncoder:
         assert info.loaded is True
         assert info.max_tokens == 512
 
+    def test_encode_query_is_default_port_path(self, make_settings):
+        """L-01/REQ-12: асимметрии нет, ``encode_query`` наследует дефолт порта."""
+        encoder = StubSparseEncoder(make_settings())
+
+        assert type(encoder).encode_query is SparseEncoder.encode_query
+        assert encoder.encode_query("Стандарт качества") == encoder.encode(
+            "Стандарт качества"
+        )
+
 
 # --------------------------------------------------------------------------- #
 # lexical
@@ -270,6 +279,13 @@ class TestLexicalSparseEncoder:
         assert info.model_name == "tiktoken:cl100k_base"
         assert info.dimension is None
         assert info.loaded is True
+
+    def test_encode_query_is_default_port_path(self, make_settings):
+        """L-01/REQ-12: асимметрии нет, ``encode_query`` наследует дефолт порта."""
+        encoder = LexicalSparseEncoder(make_settings())
+
+        assert type(encoder).encode_query is SparseEncoder.encode_query
+        assert encoder.encode_query(TEXTS[0]) == encoder.encode(TEXTS[0])
 
 
 # --------------------------------------------------------------------------- #
@@ -612,6 +628,22 @@ class TestNeuralSparseQueryPath:
     def test_splade_query_falls_back_to_forward(self, fake_neural):
         encoder = fake_neural("splade")
         assert encoder.encode_query("запрос") == encoder.encode("запрос")
+
+    def test_neural_sparse_overrides_port_default(self, make_settings):
+        """L-01: переопределение вызывается через тип порта (асимметрия M-02)."""
+        assert NeuralSparseEncoder.encode_query is not SparseEncoder.encode_query
+
+        encoder: SparseEncoder = NeuralSparseEncoder(
+            make_settings(), provider="neural_sparse"
+        )
+        encoder._tokenizer = _FakeTokenizer()
+        encoder._idf = {"tok5": 2.0, "tok3": 0.0}
+
+        # Дефолт порта ушёл бы в ``encode`` → загрузка весов (ModelUnavailable);
+        # здесь срабатывает idf-путь: только токен с весом > 0.
+        assert encoder.encode_query("запрос") == SparseVector(
+            indices=(5,), values=(2.0,)
+        )
 
 
 class TestSparseRevision:

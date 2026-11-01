@@ -5,11 +5,14 @@
 * ``RetrievalFilters`` не создаётся без ``session_id`` (RISK-6);
 * DTO неизменяемы;
 * ``EmbeddingProvider.embed_query`` по умолчанию делегирует в ``embed``;
+* ``SparseEncoder.encode_query`` по умолчанию делегирует в ``encode``,
+  а наследник может переопределить его (асимметричный query-путь, L-01);
 * все ABC не инстанцируются.
 """
 
 from __future__ import annotations
 
+import inspect
 import subprocess
 import sys
 from dataclasses import MISSING, FrozenInstanceError, fields
@@ -71,6 +74,26 @@ class _DenseProvider(EmbeddingProvider):
 
 def _sparse() -> SparseVector:
     return SparseVector(indices=(1, 2), values=(0.5, 0.25))
+
+
+class _SparseEncoderMock(SparseEncoder):
+    """Минимальный кодировщик: ``encode_query`` не переопределён (L-01)."""
+
+    def encode(self, text: str) -> SparseVector:
+        return SparseVector(indices=(len(text),), values=(1.0,))
+
+    def encode_batch(self, texts: Sequence[str]) -> list[SparseVector]:
+        return [self.encode(text) for text in texts]
+
+    def info(self) -> ModelInfo:
+        return _model_info()
+
+
+class _AsymmetricSparseEncoder(_SparseEncoderMock):
+    """Наследник с асимметричным query-путём (как ``NeuralSparseEncoder``)."""
+
+    def encode_query(self, text: str) -> SparseVector:
+        return SparseVector(indices=(99,), values=(2.0,))
 
 
 def _model_info() -> ModelInfo:
@@ -216,6 +239,49 @@ def test_embed_query_default_delegates() -> None:
 def test_embed_query_is_concrete_on_abc() -> None:
     """``embed_query`` — конкретный метод ABC, а не abstractmethod."""
     assert not getattr(EmbeddingProvider.embed_query, "__isabstractmethod__", False)
+
+
+# --------------------------------------------------------------------------- #
+# SparseEncoder.encode_query (REQ-12, L-01)
+# --------------------------------------------------------------------------- #
+
+
+def test_sparse_encode_query_default_delegates() -> None:
+    """Наследник только с ``encode``/``encode_batch``/``info`` инстанцируется."""
+    encoder = _SparseEncoderMock()
+    assert encoder.encode_query("абв") == encoder.encode("абв")
+
+
+def test_sparse_encode_query_is_concrete_on_abc() -> None:
+    """``encode_query`` — конкретный метод порта, а не abstractmethod."""
+    assert not getattr(SparseEncoder.encode_query, "__isabstractmethod__", False)
+
+
+def test_sparse_abstract_methods_unchanged() -> None:
+    """Дефолт ``encode_query`` не добавил новых абстрактных методов."""
+    assert SparseEncoder.__abstractmethods__ == frozenset(
+        {"encode", "encode_batch", "info"}
+    )
+
+
+def test_sparse_encode_query_override_is_dispatched() -> None:
+    """Полиморфизм: переопределение вызывается через тип порта."""
+    encoder: SparseEncoder = _AsymmetricSparseEncoder()
+    query = encoder.encode_query("абв")
+
+    assert query == SparseVector(indices=(99,), values=(2.0,))
+    assert query != encoder.encode("абв")
+
+
+def test_sparse_encode_query_signature_matches_port() -> None:
+    """Сигнатура и аннотация возврата у переопределения совпадают с портом."""
+    port_params = list(inspect.signature(SparseEncoder.encode_query).parameters)
+    assert port_params == ["self", "text"]
+    assert (
+        inspect.signature(SparseEncoder.encode_query).return_annotation
+        == inspect.signature(_AsymmetricSparseEncoder.encode_query).return_annotation
+        == "SparseVector"
+    )
 
 
 # --------------------------------------------------------------------------- #

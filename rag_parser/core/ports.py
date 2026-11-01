@@ -135,6 +135,10 @@ class SparseEncoder(ABC):
     def encode_batch(self, texts: Sequence[str]) -> list[SparseVector]:
         """Батчевое кодирование."""
 
+    def encode_query(self, text: str) -> SparseVector:
+        """Асимметричный запрос; по умолчанию = encode() (REQ-12, L-01)."""
+        return self.encode(text)
+
     @abstractmethod
     def info(self) -> ModelInfo:
         """Метаданные модели."""
