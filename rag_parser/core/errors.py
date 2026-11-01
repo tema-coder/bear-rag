@@ -16,6 +16,7 @@ from typing import Optional
 
 __all__ = [
     "ConfigurationError",
+    "InvalidQueryError",
     "ModelUnavailableError",
     "NoChunksError",
     "VectorStoreUnavailableError",
@@ -59,6 +60,16 @@ class NoChunksError(RuntimeError):
     эффектов (ничего не удаляется и не пишется). API-слой (I4) мапит эту
     ошибку в ``400`` с кодом ``no_chunks``; текст сообщения не содержит
     содержимого документа (REQ-19).
+    """
+
+
+class InvalidQueryError(RuntimeError):
+    """Некорректный поисковый запрос (пустой, не строка или слишком длинный).
+
+    Поднимается use case-ом поиска **до** любых обращений к провайдерам и
+    хранилищу (REQ-12). API-слой (I4) мапит эту ошибку в ``400`` с кодом
+    ``invalid_query``; сообщение содержит только длину/причину, но не текст
+    запроса (REQ-19).
     """
 
 

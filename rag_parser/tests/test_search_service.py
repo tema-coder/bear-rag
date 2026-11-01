@@ -1,0 +1,832 @@
+"""Тесты ``SearchService`` (REQ-12, REQ-22, REQ-25, A.5, A.5.1).
+
+Все проверки offline: fake-провайдеры (пишут журнал входов и считают вызовы)
++ ``InMemoryVectorStore`` с детерминированными dense/sparse точками + fake
+реранкер. Ни сети, ни весов, ни Qdrant, ни Docker.
+
+Группы (задача coder-I3-T5):
+
+1. порядок с реранком: сортировка по ``rerank_score``, ``score`` == rerank;
+2. порядок без реранка: RRD-порядок, ``score`` == ``rrf_score``, 0 вызовов;
+3. ``rerank_candidates``: реранкер получает ровно N пассажей;
+4. вход реранка: ``text_for_embedding or text``;
+5. query-путь: ``embed_query`` + ``encode_query``, документные методы — нет;
+6. тайминги: все поля заполнены, ``total_ms >= max``, ``rerank_ms == 0``;
+7. пустая выдача: ``hits == ()`` без реранкера;
+8. валидация: ``InvalidQueryError`` / ``ConfigurationError``;
+9. clamp ``top_k``/``prefetch``/``rerank_candidates`` (R-4);
+10. иммутабельность фильтров, payload и хитов.
+"""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+from uuid import UUID, uuid5
+
+import pytest
+
+from rag_parser.application import SearchResult, SearchService, SearchTimings
+from rag_parser.application.search import (
+    MAX_QUERY_CHARS,
+    RERANK_CANDIDATES_MAX,
+    SEARCH_PREFETCH_MAX,
+    SEARCH_TOP_K_MAX,
+)
+from rag_parser.core.errors import ConfigurationError, InvalidQueryError
+from rag_parser.core.ports import (
+    EmbeddingProvider,
+    ModelInfo,
+    Reranker,
+    RetrievalFilters,
+    SearchHit,
+    SparseEncoder,
+    SparseVector,
+    VectorPoint,
+)
+from rag_parser.infrastructure.vector_store import InMemoryVectorStore
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+DIMENSION = 4
+TENANT_ID = "00000000-0000-0000-0000-000000000001"
+SPACE_ID = "00000000-0000-0000-0000-000000000002"
+SESSION_ID = "session-1"
+OTHER_SESSION_ID = "session-2"
+QUERY = "гибридный поиск"
+POINT_NAMESPACE = UUID("8a2d4c6e-1b3f-4a5c-9d7e-0f1a2b3c4d5e")
+
+#: Dense-вектор запроса: ось X. Точки ранжируются по косинусу с ней.
+QUERY_DENSE = (1.0, 0.0, 0.0, 0.0)
+#: Sparse-вектор запроса: терм с индексом 1.
+QUERY_SPARSE = SparseVector(indices=(1,), values=(1.0,))
+
+HEAVY_MODULES = ("torch", "transformers", "numpy", "qdrant_client")
+
+
+# --------------------------------------------------------------------------- #
+# Настройки, fake-провайдеры, хранилище
+# --------------------------------------------------------------------------- #
+
+
+def _settings(**overrides: Any) -> SimpleNamespace:
+    """Настройки как у ``Settings``, но без pydantic/``.env`` машины."""
+    values: Dict[str, Any] = {
+        "EMBEDDING_DIM": DIMENSION,
+        "SEARCH_TOP_K": 10,
+        "SEARCH_PREFETCH_LIMIT": 50,
+        "RERANK_CANDIDATES": 50,
+        "RRF_K": 60,
+        "QDRANT_COLLECTION": "rag_test",
+        "QDRANT_SPARSE_IDF": False,
+        "DEFAULT_TENANT_ID": TENANT_ID,
+        "DEFAULT_SPACE_ID": SPACE_ID,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+class FakeEmbeddingProvider(EmbeddingProvider):
+    """Dense-провайдер: ``embed_query`` пишет журнал, документные — падают."""
+
+    def __init__(self, vector: Sequence[float] = QUERY_DENSE) -> None:
+        self._vector = list(vector)
+        self.query_inputs: List[str] = []
+
+    @property
+    def dimension(self) -> int:
+        return DIMENSION
+
+    def embed(self, text: str) -> List[float]:  # pragma: no cover - guard
+        raise AssertionError("document embed() must not be called by search")
+
+    def embed_batch(  # pragma: no cover - guard
+        self, texts: Sequence[str]
+    ) -> List[List[float]]:
+        raise AssertionError("document embed_batch() must not be called by search")
+
+    def embed_query(self, text: str) -> List[float]:
+        self.query_inputs.append(text)
+        return list(self._vector)
+
+    def info(self) -> ModelInfo:
+        return ModelInfo(
+            role="dense",
+            provider="fake",
+            model_name="query-only",
+            revision=None,
+            dimension=DIMENSION,
+            device="cpu",
+            dtype="float32",
+            max_tokens=None,
+            loaded=True,
+        )
+
+
+class FakeSparseEncoder(SparseEncoder):
+    """Sparse-энкодер: ``encode_query`` пишет журнал, документные — падают."""
+
+    def __init__(self, vector: SparseVector = QUERY_SPARSE) -> None:
+        self._vector = vector
+        self.query_inputs: List[str] = []
+
+    def encode(self, text: str) -> SparseVector:  # pragma: no cover - guard
+        raise AssertionError("document encode() must not be called by search")
+
+    def encode_batch(  # pragma: no cover - guard
+        self, texts: Sequence[str]
+    ) -> List[SparseVector]:
+        raise AssertionError("document encode_batch() must not be called by search")
+
+    def encode_query(self, text: str) -> SparseVector:
+        self.query_inputs.append(text)
+        return self._vector
+
+    def info(self) -> ModelInfo:
+        return ModelInfo(
+            role="sparse",
+            provider="fake",
+            model_name="query-only",
+            revision=None,
+            dimension=None,
+            device="cpu",
+            dtype="float32",
+            max_tokens=512,
+            loaded=True,
+        )
+
+
+class RecordingReranker(Reranker):
+    """Fake-реранкер: журнал входов + скоры из отображения «пассаж → скор»."""
+
+    def __init__(self, scores: Optional[Mapping[str, float]] = None) -> None:
+        self._scores = dict(scores) if scores is not None else {}
+        self.calls: List[tuple[str, List[str]]] = []
+
+    def rerank(self, query: str, passages: Sequence[str]) -> List[float]:
+        batch = list(passages)
+        self.calls.append((query, batch))
+        return [float(self._scores.get(passage, 0.5)) for passage in batch]
+
+    def info(self) -> ModelInfo:
+        return ModelInfo(
+            role="rerank",
+            provider="fake",
+            model_name="recording",
+            revision=None,
+            dimension=None,
+            device="cpu",
+            dtype="float32",
+            max_tokens=2048,
+            loaded=True,
+        )
+
+    @property
+    def passages_seen(self) -> List[str]:
+        return [passage for _query, batch in self.calls for passage in batch]
+
+
+class RecordingStore(InMemoryVectorStore):
+    """``InMemoryVectorStore`` + журнал вызовов ``search_hybrid``."""
+
+    def __init__(self, settings: SimpleNamespace) -> None:
+        super().__init__(settings)
+        self.hybrid_calls: List[Dict[str, Any]] = []
+
+    def search_hybrid(
+        self,
+        dense: Sequence[float],
+        sparse: SparseVector,
+        filters: RetrievalFilters,
+        top_k: int,
+        prefetch: int = 50,
+        rrf_k: int = 60,
+    ) -> List[SearchHit]:
+        self.hybrid_calls.append(
+            {
+                "dense": tuple(dense),
+                "sparse": sparse,
+                "filters": filters,
+                "top_k": top_k,
+                "prefetch": prefetch,
+                "rrf_k": rrf_k,
+            }
+        )
+        return super().search_hybrid(
+            dense, sparse, filters, top_k, prefetch=prefetch, rrf_k=rrf_k
+        )
+
+
+def _payload(
+    chunk_id: str,
+    *,
+    text: str,
+    text_for_embedding: Optional[str] = None,
+    sequence: int = 0,
+) -> Dict[str, Any]:
+    """Payload A.3-минимум для ``InMemoryVectorStore.upsert``."""
+    return {
+        "chunk_id": chunk_id,
+        "document_id": "doc-1",
+        "session_id": SESSION_ID,
+        "tenant_id": TENANT_ID,
+        "space_id": SPACE_ID,
+        "sequence": sequence,
+        "block_type": "text",
+        "text": text,
+        "text_for_embedding": text_for_embedding,
+    }
+
+
+def _point(
+    chunk_id: str,
+    *,
+    dense: Sequence[float],
+    sparse: SparseVector = SparseVector(indices=(), values=()),
+    text: Optional[str] = None,
+    text_for_embedding: Optional[str] = None,
+    sequence: int = 0,
+) -> VectorPoint:
+    """Точка индекса с детерминированным id (uuid5 от ``chunk_id``)."""
+    return VectorPoint(
+        id=uuid5(POINT_NAMESPACE, chunk_id),
+        dense=tuple(float(value) for value in dense),
+        sparse=sparse,
+        payload=_payload(
+            chunk_id,
+            text=text if text is not None else f"текст {chunk_id}",
+            text_for_embedding=text_for_embedding,
+            sequence=sequence,
+        ),
+    )
+
+
+def _three_points() -> List[VectorPoint]:
+    """Три точки: RRF-порядок ``a, c, b``, реранк-порядок ``b, c, a``."""
+    return [
+        _point(
+            "a",
+            dense=(1.0, 0.0, 0.0, 0.0),
+            sparse=SparseVector(indices=(1,), values=(0.1,)),
+        ),
+        _point(
+            "b",
+            dense=(0.5, 0.5, 0.0, 0.0),
+            sparse=SparseVector(indices=(1,), values=(0.2,)),
+        ),
+        _point(
+            "c",
+            dense=(0.1, 0.9, 0.0, 0.0),
+            sparse=SparseVector(indices=(1,), values=(0.3,)),
+        ),
+    ]
+
+
+def _fifty_points() -> List[VectorPoint]:
+    """50 точек: dense-косин��с строго убывает, sparse-ветка пуста."""
+    return [
+        _point(
+            f"p{index:02d}",
+            dense=(1.0, index / 100.0, 0.0, 0.0),
+            text=f"пассаж номер {index:02d}",
+            sequence=index,
+        )
+        for index in range(50)
+    ]
+
+
+RERANK_SCORES = {"текст a": 0.2, "текст b": 0.9, "текст c": 0.5}
+
+#: Сентинел «фильтры по умолчанию» (``None`` — валидный аргумент для проверки).
+_DEFAULT_FILTERS: Any = object()
+
+
+class Harness:
+    """Собранный сервис + доступ к фейкам и журналу хранилища."""
+
+    def __init__(
+        self,
+        *,
+        points: Optional[Sequence[VectorPoint]] = None,
+        settings: Optional[SimpleNamespace] = None,
+        reranker: Optional[Reranker] = None,
+        embedding: Optional[EmbeddingProvider] = None,
+        sparse: Optional[SparseEncoder] = None,
+        with_reranker: bool = True,
+    ) -> None:
+        self.settings = settings if settings is not None else _settings()
+        self.embedding = (
+            embedding if embedding is not None else FakeEmbeddingProvider()
+        )
+        self.sparse = sparse if sparse is not None else FakeSparseEncoder()
+        self.reranker = reranker if reranker is not None else RecordingReranker()
+        self.store = RecordingStore(self.settings)
+        if points:
+            self.store.upsert(points)
+        self.service = SearchService(
+            self.embedding,
+            self.sparse,
+            self.reranker if with_reranker else None,
+            self.store,
+            self.settings,
+        )
+
+    def search(
+        self,
+        *,
+        query: str = QUERY,
+        filters: Any = _DEFAULT_FILTERS,
+        **kwargs: Any,
+    ) -> SearchResult:
+        if filters is _DEFAULT_FILTERS:
+            filters = RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
+        return self.service.execute(query, filters, **kwargs)
+
+
+# --------------------------------------------------------------------------- #
+# 1. Порядок с реранком
+# --------------------------------------------------------------------------- #
+
+
+class TestRerankOrder:
+    """REQ-12: при реранке ``score`` = ``rerank_score``, сортировка desc."""
+
+    def test_order_follows_rerank_scores(self) -> None:
+        harness = Harness(
+            points=_three_points(),
+            reranker=RecordingReranker(RERANK_SCORES),
+        )
+
+        result = harness.search()
+
+        assert [hit.chunk_id for hit in result.hits] == ["b", "c", "a"]
+        assert [hit.score for hit in result.hits] == [0.9, 0.5, 0.2]
+        for hit in result.hits:
+            assert hit.score == hit.rerank_score
+            assert hit.rrf_score is not None
+        assert len(result.hits) <= result.top_k
+
+    def test_order_differs_from_rrf(self) -> None:
+        """Реранк действительно меняет порядок, а не повторяет RRF."""
+        harness = Harness(
+            points=_three_points(),
+            reranker=RecordingReranker(RERANK_SCORES),
+        )
+        rrf_only = harness.search(use_rerank=False)
+        reranked = harness.search()
+
+        assert [hit.chunk_id for hit in rrf_only.hits] != [
+            hit.chunk_id for hit in reranked.hits
+        ]
+
+    def test_top_k_truncates_reranked_hits(self) -> None:
+        harness = Harness(
+            points=_three_points(),
+            reranker=RecordingReranker(RERANK_SCORES),
+        )
+
+        result = harness.search(top_k=2)
+
+        assert [hit.chunk_id for hit in result.hits] == ["b", "c"]
+        assert result.top_k == 2
+
+
+# --------------------------------------------------------------------------- #
+# 2. Порядок без реранка
+# --------------------------------------------------------------------------- #
+
+
+class TestNoRerank:
+    """REQ-25: ``use_rerank=False`` — RRF-порядок и ноль вызовов реранкера."""
+
+    def test_order_and_score_equal_rrf(self) -> None:
+        harness = Harness(
+            points=_three_points(),
+            reranker=RecordingReranker(RERANK_SCORES),
+        )
+        filters = RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
+        expected = harness.store.search_hybrid(
+            QUERY_DENSE,
+            QUERY_SPARSE,
+            filters,
+            top_k=50,
+            prefetch=50,
+            rrf_k=60,
+        )
+
+        result = harness.search(filters=filters, use_rerank=False)
+
+        assert [hit.chunk_id for hit in result.hits] == [
+            hit.chunk_id for hit in expected
+        ]
+        assert [hit.score for hit in result.hits] == [hit.rrf_score for hit in expected]
+        assert all(hit.rerank_score is None for hit in result.hits)
+
+    def test_reranker_not_called(self) -> None:
+        harness = Harness(
+            points=_three_points(),
+            reranker=RecordingReranker(RERANK_SCORES),
+        )
+
+        result = harness.search(use_rerank=False)
+
+        assert harness.reranker.calls == []
+        assert result.use_rerank is False
+        assert result.timings.rerank_ms == 0.0
+
+    def test_without_reranker_object_uses_rrf(self) -> None:
+        """``reranker is None`` — поиск работает, ``score`` = ``rrf_score``."""
+        harness = Harness(points=_three_points(), with_reranker=False)
+
+        result = harness.search()
+
+        assert result.hits
+        assert all(hit.rerank_score is None for hit in result.hits)
+        assert all(hit.score == hit.rrf_score for hit in result.hits)
+        assert result.timings.rerank_ms == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# 3. rerank_candidates
+# --------------------------------------------------------------------------- #
+
+
+class TestRerankCandidates:
+    """REQ-12: реранкер получает ровно ``rerank_candidates`` лучших хитов."""
+
+    def test_only_n_candidates_are_reranked(self) -> None:
+        harness = Harness(points=_fifty_points())
+
+        result = harness.search(rerank_candidates=5, top_k=10)
+
+        assert len(harness.reranker.calls) == 1
+        assert len(harness.reranker.calls[0][1]) == 5
+        assert result.rerank_candidates == 5
+        assert len(result.hits) <= result.top_k
+
+    def test_candidates_are_prefix_of_rrf_order(self) -> None:
+        harness = Harness(points=_fifty_points())
+        filters = RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
+        expected = harness.store.search_hybrid(
+            QUERY_DENSE, QUERY_SPARSE, filters, top_k=50, prefetch=50, rrf_k=60
+        )
+
+        harness.search(rerank_candidates=5, top_k=10)
+
+        assert harness.reranker.passages_seen == [
+            hit.payload["text"] for hit in expected[:5]
+        ]
+
+
+# --------------------------------------------------------------------------- #
+# 4. Вход реранка
+# --------------------------------------------------------------------------- #
+
+
+class TestRerankInput:
+    """A.5.1: реранкер получает ``payload["text_for_embedding"] or text``."""
+
+    def test_enriched_preferred_over_raw(self) -> None:
+        points = [
+            _point(
+                "enriched",
+                dense=(1.0, 0.0, 0.0, 0.0),
+                text="сырой текст",
+                text_for_embedding="обогащённый текст",
+            ),
+            _point(
+                "raw",
+                dense=(0.5, 0.5, 0.0, 0.0),
+                text="только сырой текст",
+                text_for_embedding=None,
+            ),
+        ]
+        harness = Harness(
+            points=points,
+            reranker=RecordingReranker(
+                {"обогащённый текст": 0.9, "только сырой текст": 0.3}
+            ),
+        )
+
+        result = harness.search()
+
+        assert harness.reranker.passages_seen == [
+            "обогащённый текст",
+            "только сырой текст",
+        ]
+        scores = {hit.chunk_id: hit.rerank_score for hit in result.hits}
+        assert scores == {"enriched": 0.9, "raw": 0.3}
+
+    def test_score_length_mismatch_is_rejected(self) -> None:
+        class ShortReranker(RecordingReranker):
+            def rerank(self, query: str, passages: Sequence[str]) -> List[float]:
+                return super().rerank(query, passages)[:1]
+
+        harness = Harness(points=_three_points(), reranker=ShortReranker())
+
+        with pytest.raises(ConfigurationError):
+            harness.search()
+
+
+# --------------------------------------------------------------------------- #
+# 5. Query-путь
+# --------------------------------------------------------------------------- #
+
+
+class TestQueryPath:
+    """A.5.1: только ``embed_query`` + ``encode_query``, без документных."""
+
+    def test_query_methods_are_used_once(self) -> None:
+        harness = Harness(points=_three_points())
+
+        harness.search()
+
+        assert harness.embedding.query_inputs == [QUERY]
+        assert harness.sparse.query_inputs == [QUERY]
+        assert harness.store.hybrid_calls[0]["dense"] == QUERY_DENSE
+        assert harness.store.hybrid_calls[0]["sparse"] == QUERY_SPARSE
+
+
+# --------------------------------------------------------------------------- #
+# 6. Тайминги
+# --------------------------------------------------------------------------- #
+
+
+class TestTimings:
+    """REQ-12: пять полей, все >= 0, ``total_ms >= max`` компонентов."""
+
+    def test_all_fields_filled_and_non_negative(self) -> None:
+        harness = Harness(
+            points=_three_points(),
+            reranker=RecordingReranker(RERANK_SCORES),
+        )
+
+        timings = harness.search().timings
+
+        assert isinstance(timings, SearchTimings)
+        values = [
+            timings.embedding_ms,
+            timings.sparse_ms,
+            timings.search_ms,
+            timings.rerank_ms,
+            timings.total_ms,
+        ]
+        assert all(value >= 0.0 for value in values)
+        assert timings.total_ms >= max(values[:4])
+
+    def test_rerank_ms_is_zero_without_rerank(self) -> None:
+        harness = Harness(points=_three_points())
+
+        timings = harness.search(use_rerank=False).timings
+
+        assert timings.rerank_ms == 0.0
+        assert timings.total_ms >= max(
+            timings.embedding_ms, timings.sparse_ms, timings.search_ms
+        )
+
+
+# --------------------------------------------------------------------------- #
+# 7. Пустая выдача
+# --------------------------------------------------------------------------- #
+
+
+class TestEmptyResults:
+    """Пустое хранилище — пустой tuple без исключения и без реранка."""
+
+    def test_empty_store(self) -> None:
+        harness = Harness(points=[])
+
+        result = harness.search()
+
+        assert result.hits == ()
+        assert isinstance(result.hits, tuple)
+        assert harness.reranker.calls == []
+        assert result.timings.rerank_ms == 0.0
+
+    def test_other_session_scope_is_empty(self) -> None:
+        harness = Harness(points=_three_points())
+
+        result = harness.search(
+            filters=RetrievalFilters.scoped(OTHER_SESSION_ID, TENANT_ID, SPACE_ID)
+        )
+
+        assert result.hits == ()
+        assert harness.reranker.calls == []
+
+
+# --------------------------------------------------------------------------- #
+# 8. Валидация
+# --------------------------------------------------------------------------- #
+
+
+class TestValidation:
+    """REQ-12: запрос и скоуп проверяются до провайдеров и хранилища."""
+
+    @pytest.mark.parametrize("query", ["", "   ", "\n\t "])
+    def test_blank_query_rejected(self, query: str) -> None:
+        harness = Harness(points=_three_points())
+
+        with pytest.raises(InvalidQueryError):
+            harness.search(query=query)
+        assert harness.embedding.query_inputs == []
+        assert harness.store.hybrid_calls == []
+
+    def test_too_long_query_rejected(self) -> None:
+        harness = Harness(points=_three_points())
+
+        with pytest.raises(InvalidQueryError):
+            harness.search(query="я" * (MAX_QUERY_CHARS + 1))
+        assert harness.embedding.query_inputs == []
+
+    def test_max_length_query_accepted(self) -> None:
+        harness = Harness(points=_three_points())
+
+        result = harness.search(query="я" * MAX_QUERY_CHARS)
+
+        assert result.query == "я" * MAX_QUERY_CHARS
+
+    def test_non_string_query_rejected(self) -> None:
+        harness = Harness(points=_three_points())
+
+        with pytest.raises(InvalidQueryError):
+            harness.search(query=123)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize(
+        "filters",
+        [
+            None,
+            RetrievalFilters(session_id=SESSION_ID),
+            RetrievalFilters(session_id=SESSION_ID, tenant_id=TENANT_ID),
+            RetrievalFilters(session_id="", tenant_id=TENANT_ID, space_id=SPACE_ID),
+            RetrievalFilters(session_id=SESSION_ID, tenant_id=TENANT_ID, space_id=" "),
+        ],
+    )
+    def test_incomplete_scope_rejected(self, filters: Any) -> None:
+        harness = Harness(points=_three_points())
+
+        with pytest.raises(ConfigurationError):
+            harness.search(filters=filters)
+        assert harness.store.hybrid_calls == []
+        assert harness.reranker.calls == []
+
+    def test_non_integer_limit_rejected(self) -> None:
+        harness = Harness(points=_three_points())
+
+        with pytest.raises(ConfigurationError):
+            harness.search(top_k="десять")  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------- #
+# 9. Clamp (R-4)
+# --------------------------------------------------------------------------- #
+
+
+class TestClamp:
+    """R-4: фактические значения в результате после clamp."""
+
+    def test_top_k_is_capped(self) -> None:
+        harness = Harness(points=_fifty_points())
+
+        result = harness.search(top_k=10_000)
+
+        assert result.top_k == SEARCH_TOP_K_MAX
+        assert len(result.hits) <= SEARCH_TOP_K_MAX
+
+    def test_zero_prefetch_is_raised_to_one(self) -> None:
+        harness = Harness(points=_three_points())
+
+        result = harness.search(prefetch=0)
+
+        assert result.prefetch == 1
+        assert harness.store.hybrid_calls[0]["prefetch"] == 1
+        assert harness.store.hybrid_calls[0]["top_k"] == 1
+
+    def test_prefetch_is_capped(self) -> None:
+        harness = Harness(points=_three_points())
+
+        result = harness.search(prefetch=10_000)
+
+        assert result.prefetch == SEARCH_PREFETCH_MAX
+        assert harness.store.hybrid_calls[0]["prefetch"] == SEARCH_PREFETCH_MAX
+
+    def test_rerank_candidates_are_capped(self) -> None:
+        harness = Harness(points=_three_points())
+
+        result = harness.search(rerank_candidates=10_000)
+
+        assert result.rerank_candidates == min(
+            RERANK_CANDIDATES_MAX, SEARCH_TOP_K_MAX * 2
+        )
+
+    def test_negative_top_k_is_raised_to_one(self) -> None:
+        harness = Harness(points=_three_points())
+
+        result = harness.search(top_k=-5)
+
+        assert result.top_k == 1
+        assert len(result.hits) == 1
+
+    def test_defaults_come_from_settings(self) -> None:
+        settings = _settings(
+            SEARCH_TOP_K=3,
+            SEARCH_PREFETCH_LIMIT=7,
+            RERANK_CANDIDATES=4,
+        )
+        harness = Harness(points=_fifty_points(), settings=settings)
+
+        result = harness.search()
+
+        assert result.top_k == 3
+        assert result.prefetch == 7
+        assert result.rerank_candidates == 4
+        assert harness.store.hybrid_calls[0]["rrf_k"] == settings.RRF_K
+        assert len(result.hits) == 3
+
+
+# --------------------------------------------------------------------------- #
+# 10. Иммутабельность
+# --------------------------------------------------------------------------- #
+
+
+class TestImmutability:
+    """REQ-22: фильтры, payload хранилища и хиты не мутируются/не алиасятся."""
+
+    def test_filters_and_payloads_are_untouched(self) -> None:
+        points = _three_points()
+        originals = [copy.deepcopy(point.payload) for point in points]
+        harness = Harness(points=points)
+        filters = RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
+        filters_before = copy.deepcopy(filters)
+
+        result = harness.search(filters=filters)
+
+        assert result.hits
+        assert filters == filters_before
+        assert [point.payload for point in points] == originals
+        stored = harness.store.search_hybrid(
+            QUERY_DENSE,
+            QUERY_SPARSE,
+            filters,
+            top_k=50,
+            prefetch=50,
+            rrf_k=60,
+        )
+        by_chunk = {hit.chunk_id: hit.payload for hit in stored}
+        assert by_chunk == {payload["chunk_id"]: payload for payload in originals}
+
+    def test_hits_are_tuple_and_do_not_share_payloads(self) -> None:
+        harness = Harness(points=_three_points())
+
+        result = harness.search()
+
+        assert isinstance(result.hits, tuple)
+        assert result.hits[0].payload is not result.hits[1].payload
+        result.hits[0].payload["text"] = "mutated"
+        assert result.hits[1].payload["text"] != "mutated"
+        filters = RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
+        stored = harness.store.search_hybrid(
+            QUERY_DENSE,
+            QUERY_SPARSE,
+            filters,
+            top_k=50,
+            prefetch=50,
+            rrf_k=60,
+        )
+        assert {hit.payload["text"] for hit in stored} == {"текст a", "текст b", "текст c"}
+
+    def test_result_is_frozen(self) -> None:
+        harness = Harness(points=_three_points())
+
+        result = harness.search()
+
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            result.top_k = 1  # type: ignore[misc]
+
+
+# --------------------------------------------------------------------------- #
+# Архитектура: импорт без тяжёлых зависимостей
+# --------------------------------------------------------------------------- #
+
+
+def test_search_import_does_not_load_heavy_modules() -> None:
+    """``import rag_parser.application.search`` без torch/transformers/qdrant/numpy."""
+    code = (
+        "import sys, rag_parser.application as a, "
+        "rag_parser.application.search as s; "
+        "print(','.join(m for m in %r if m in sys.modules))" % (HEAVY_MODULES,)
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    loaded = [name for name in result.stdout.strip().split(",") if name]
+    assert loaded == [], f"application import pulled: {loaded}"
