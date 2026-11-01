@@ -98,6 +98,18 @@ def process(
         temp_path.unlink(missing_ok=True)
 
 
+def render_index_search_tab() -> None:
+    """Ленивый рендер вкладки «Индекс / Поиск» (REQ-14).
+
+    Импорт внутри функции: ``import rag_parser.frontend.app`` не должен
+    тянуть ``torch``/``transformers`` (TECH-9, REQ-24). Сама вкладка работает
+    без запущенного API — сервисы берутся из composition root.
+    """
+    from rag_parser.frontend.index_search_tab import render_tab
+
+    render_tab()
+
+
 def render_metadata(metadata: dict) -> None:
     if not metadata:
         return
@@ -197,7 +209,16 @@ def main() -> None:
         return
 
     chunks = result["chunks"]
-    tabs = st.tabs(["Markdown", "Чанки", "Дерево документа", "Метаданные", "Скачать"])
+    tabs = st.tabs(
+        [
+            "Markdown",
+            "Чанки",
+            "Дерево документа",
+            "Метаданные",
+            "Скачать",
+            "Индекс / Поиск",
+        ]
+    )
 
     with tabs[0]:
         st.markdown(result["markdown"])
@@ -259,6 +280,9 @@ def main() -> None:
             file_name=f"{base_name}.tree.json",
             mime="application/json",
         )
+
+    with tabs[5]:
+        render_index_search_tab()
 
 
 main()
