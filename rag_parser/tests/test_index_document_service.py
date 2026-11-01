@@ -186,15 +186,25 @@ class RecordingSparseEncoder(SparseEncoder):
 
 
 class RecordingStore(InMemoryVectorStore):
-    """Хранилище, запоминающее переданные в ``upsert`` точки."""
+    """Хранилище, запоминающее переданные в ``upsert``/``delete`` вызовы."""
 
     def __init__(self, settings) -> None:  # noqa: D401 - тестовая обёртка
         super().__init__(settings)
         self.received: List[VectorPoint] = []
+        self.upsert_calls: List[List[VectorPoint]] = []
+        self.delete_calls: List[RetrievalFilters] = []
+        self.events: List[str] = []
 
     def upsert(self, points: Sequence[VectorPoint]) -> int:
         self.received = list(points)
+        self.upsert_calls.append(list(points))
+        self.events.append("upsert")
         return super().upsert(points)
+
+    def delete(self, filters: RetrievalFilters) -> int:
+        self.delete_calls.append(filters)
+        self.events.append("delete")
+        return super().delete(filters)
 
 
 # --------------------------------------------------------------------------- #
@@ -391,6 +401,20 @@ class TestPayload:
 
         assert harness.payload_for(chunks[0])["mime_type"] is None
 
+    def test_missing_metadata_keys_become_none(self) -> None:
+        """A.3: нет ключа в ``metadata`` → ``None``, а не ``KeyError``/``"None"``."""
+        document_id = uuid4()
+        chunk = _make_chunk(document_id, metadata={})
+        harness = Harness()
+
+        harness.index(document_id, [chunk])
+
+        payload = harness.payload_for(chunk)
+        assert set(payload) == set(PAYLOAD_KEYS)
+        for key in ("block_type", "parent_id", "breadcrumb", "chunk_order"):
+            assert payload[key] is None, key
+        assert chunk.metadata == {}
+
 
 # --------------------------------------------------------------------------- #
 # 2-3. Идемпотентность и переиндексация
@@ -436,6 +460,27 @@ class TestIdempotency:
 
         assert result.deleted == 3
         assert harness.stats().points == 5
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason=(
+            "F-1 (tester-I3-T4): delete скоупится по document_version, а "
+            "REQ-8/ADR-002 требуют document_id+session_id. Открытое решение "
+            "архитектора: тест фиксирует ожидание ТЗ, а не молчаливое расхождение."
+        ),
+    )
+    def test_new_version_removes_previous_version_points(self) -> None:
+        """REQ-8/ADR-002: переиндексация документа удаляет точки прошлой версии."""
+        document_id = uuid4()
+        harness = Harness()
+        harness.index(document_id, _chunks(document_id, 3), document_version=1)
+
+        result = harness.index(
+            document_id, _chunks(document_id, 3, version=2), document_version=2
+        )
+
+        assert result.deleted == 3
+        assert harness.stats().points == 3
 
 
 # --------------------------------------------------------------------------- #
@@ -579,6 +624,24 @@ class TestImmutability:
             assert point.payload is not chunk.metadata
             assert set(point.payload) == set(PAYLOAD_KEYS)
 
+    def test_mutating_one_payload_does_not_touch_neighbours(self) -> None:
+        """REQ-22: payload-ы точек не разделяют состояние."""
+        document_id = uuid4()
+        store = RecordingStore(_settings())
+        harness = Harness(store=store)
+        chunks = _chunks(document_id, 3)
+
+        harness.index(document_id, chunks)
+
+        first, second = store.received[0], store.received[1]
+        before_second = dict(second.payload)
+        first.payload["text"] = "мутация"
+        first.payload["block_type"] = "table"
+
+        assert second.payload == before_second
+        assert second.payload["text"] == chunks[1].text
+        assert second.payload["block_type"] == "text"
+
     def test_mutating_payload_does_not_change_chunk(self) -> None:
         document_id = uuid4()
         chunk = _make_chunk(document_id, text="исходный текст")
@@ -606,7 +669,8 @@ class TestErrors:
     """Валидация до побочных эффектов; ошибка провайдера не трогает хранилище."""
 
     def test_empty_chunks_raises_no_chunks_error(self) -> None:
-        harness = Harness()
+        store = RecordingStore(_settings())
+        harness = Harness(store=store)
 
         with pytest.raises(NoChunksError):
             harness.index(uuid4(), [])
@@ -614,28 +678,37 @@ class TestErrors:
         assert harness.stats().points == 0
         assert harness.embedding.calls == []
         assert harness.sparse.calls == []
+        # 0 обращений к хранилищу: delete/upsert не вызывались (spy, а не «пусто»).
+        assert store.delete_calls == []
+        assert store.upsert_calls == []
 
     @pytest.mark.parametrize("session_id", ["", "   ", "\t\n"])
     def test_blank_session_id_is_rejected(self, session_id: str) -> None:
         document_id = uuid4()
-        harness = Harness()
+        store = RecordingStore(_settings())
+        harness = Harness(store=store)
 
         with pytest.raises(ConfigurationError, match="session_id"):
             harness.index(document_id, _chunks(document_id, 2), session_id=session_id)
 
         assert harness.embedding.calls == []
         assert harness.stats().points == 0
+        assert store.delete_calls == []
+        assert store.upsert_calls == []
 
     def test_foreign_document_id_is_rejected(self) -> None:
         document_id = uuid4()
         foreign = _make_chunk(uuid4(), sequence=0)
-        harness = Harness()
+        store = RecordingStore(_settings())
+        harness = Harness(store=store)
 
         with pytest.raises(ConfigurationError, match="document"):
             harness.index(document_id, [foreign])
 
         assert harness.stats().points == 0
         assert harness.embedding.calls == []
+        assert store.delete_calls == []
+        assert store.upsert_calls == []
 
     def test_foreign_document_version_is_rejected(self) -> None:
         document_id = uuid4()
@@ -662,9 +735,12 @@ class TestErrors:
     def test_model_unavailable_leaves_store_untouched(self, provider: str) -> None:
         document_id = uuid4()
         chunks = _chunks(document_id, 2)
-        harness = Harness()
+        store = RecordingStore(_settings())
+        harness = Harness(store=store)
         harness.index(document_id, chunks)
         before = harness.stats().points
+        store.delete_calls.clear()
+        store.upsert_calls.clear()
 
         error = ModelUnavailableError(
             "weights are not available", role="dense", model_name="stub"
@@ -680,6 +756,8 @@ class TestErrors:
         assert excinfo.value is error
         # Ничего не удалено и не записано: векторы считаются до мутации.
         assert harness.stats().points == before == len(chunks)
+        assert store.delete_calls == []
+        assert store.upsert_calls == []
         assert harness.payload_for(chunks[0])["text"] == chunks[0].text
 
     def test_misaligned_embedding_output_is_rejected(self) -> None:
@@ -741,6 +819,38 @@ class TestSessionIsolation:
 
         assert harness.stats(SESSION_ID).points == 2
         assert harness.stats(OTHER_SESSION_ID).points == 1
+
+
+class TestDeleteScope:
+    """Скоуп ``delete``: session + document (+ version) + tenant/space."""
+
+    def test_delete_filter_carries_full_scope(self) -> None:
+        document_id = uuid4()
+        store = RecordingStore(_settings())
+        harness = Harness(store=store)
+
+        harness.index(
+            document_id, _chunks(document_id, 2, version=3), document_version=3
+        )
+
+        assert len(store.delete_calls) == 1
+        filters = store.delete_calls[0]
+        assert filters.session_id == SESSION_ID
+        assert filters.tenant_id == TENANT_ID
+        assert filters.space_id == SPACE_ID
+        assert filters.document_id == str(document_id)
+        assert filters.document_version == 3
+        assert filters.block_types == ()
+
+    def test_delete_precedes_upsert(self) -> None:
+        """Порядок «delete → upsert» (REQ-8): иначе повторная индексация дублирует."""
+        document_id = uuid4()
+        store = RecordingStore(_settings())
+        harness = Harness(store=store)
+
+        harness.index(document_id, _chunks(document_id, 2))
+
+        assert store.events == ["delete", "upsert"]
 
 
 # --------------------------------------------------------------------------- #
