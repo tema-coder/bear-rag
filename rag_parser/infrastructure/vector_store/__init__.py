@@ -6,6 +6,8 @@
   :data:`DENSE_VECTOR_NAME`, :data:`SPARSE_VECTOR_NAME` — stdlib-описание
   схемы коллекции (A.2/A.3), пригодное для ``QdrantVectorStore`` (I3-T2);
 * :func:`collection_spec` — иммутабельная спецификация коллекции;
+* :func:`check_filters`, :func:`matches`, :func:`check_payload` — общая
+  валидация скоупа/фильтров/payload для всех бэкендов (M-01, L-03);
 * :func:`fuse_rrf` — единственная реализация RRF (A.5);
 * :class:`InMemoryVectorStore` — реализация порта ``VectorStore`` без
   внешних зависимостей (REQ-10).
@@ -16,6 +18,12 @@
 
 from __future__ import annotations
 
+from rag_parser.infrastructure.vector_store.filters import (
+    SCOPE_FIELDS,
+    check_filters,
+    check_payload,
+    matches,
+)
 from rag_parser.infrastructure.vector_store.memory import InMemoryVectorStore
 from rag_parser.infrastructure.vector_store.rrf import DEFAULT_RRF_K, fuse_rrf
 from rag_parser.infrastructure.vector_store.schema import (
@@ -41,10 +49,14 @@ __all__ = [
     "PAYLOAD_KEYS",
     "PAYLOAD_SCHEMA_TYPES",
     "REQUIRED_PAYLOAD_KEYS",
+    "SCOPE_FIELDS",
     "SPARSE_VECTOR_NAME",
     "CollectionSpec",
     "InMemoryVectorStore",
+    "check_filters",
+    "check_payload",
     "collection_spec",
     "fuse_rrf",
+    "matches",
     "missing_required_keys",
 ]

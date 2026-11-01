@@ -23,6 +23,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from rag_parser.core import ports
+from rag_parser.core.errors import ConfigurationError
 from rag_parser.core.ports import (
     EmbeddingProvider,
     IndexStats,
@@ -188,6 +189,72 @@ def test_filters_defaults_are_immutable_friendly() -> None:
     assert filters.document_id is None
     assert filters.document_version is None
     assert filters.block_types == ()
+
+
+# --------------------------------------------------------------------------- #
+# RetrievalFilters.scoped: обязательный скоуп (M-01)
+# --------------------------------------------------------------------------- #
+
+
+def test_scoped_constructor_sets_full_scope() -> None:
+    """``scoped`` заполняет обязательные поля и оставляет опции пустыми."""
+    filters = RetrievalFilters.scoped("s-1", "t-1", "sp-1")
+
+    assert (filters.session_id, filters.tenant_id, filters.space_id) == (
+        "s-1",
+        "t-1",
+        "sp-1",
+    )
+    assert filters.document_id is None
+    assert filters.document_version is None
+    assert filters.block_types == ()
+
+
+def test_scoped_constructor_passes_optional_fields() -> None:
+    """Опциональные фильтры передаются, ``block_types`` приводится к tuple."""
+    filters = RetrievalFilters.scoped(
+        "s-1",
+        "t-1",
+        "sp-1",
+        document_id="doc-1",
+        document_version=3,
+        block_types=["text", "table"],  # type: ignore[arg-type]
+    )
+
+    assert filters.document_id == "doc-1"
+    assert filters.document_version == 3
+    assert filters.block_types == ("text", "table")
+    assert isinstance(filters.block_types, tuple)
+
+
+@pytest.mark.parametrize(
+    ("args", "field"),
+    [
+        pytest.param(("", "t-1", "sp-1"), "session_id", id="empty-session"),
+        pytest.param(("   ", "t-1", "sp-1"), "session_id", id="blank-session"),
+        pytest.param(("s-1", "", "sp-1"), "tenant_id", id="empty-tenant"),
+        pytest.param(("s-1", "t-1", "\t\n"), "space_id", id="blank-space"),
+        pytest.param(("s-1", None, "sp-1"), "tenant_id", id="none-tenant"),
+        pytest.param(("s-1", "t-1", None), "space_id", id="none-space"),
+    ],
+)
+def test_scoped_constructor_rejects_incomplete_scope(args, field: str) -> None:
+    """Пустой/нестроковый скоуп → ``ConfigurationError`` с именем поля."""
+    with pytest.raises(ConfigurationError, match=field):
+        RetrievalFilters.scoped(*args)  # type: ignore[arg-type]
+
+
+def test_scoped_constructor_returns_frozen_filters() -> None:
+    """``scoped`` возвращает иммутабельный DTO, как и обычный конструктор."""
+    filters = RetrievalFilters.scoped("s-1", "t-1", "sp-1")
+
+    with pytest.raises(FrozenInstanceError):
+        filters.tenant_id = "t-2"  # type: ignore[misc]
+
+
+def test_scoped_constructor_is_a_classmethod() -> None:
+    """``scoped`` — classmethod (позволяет подклассам/тестам не дублировать логику)."""
+    assert isinstance(inspect.getattr_static(RetrievalFilters, "scoped"), classmethod)
 
 
 # --------------------------------------------------------------------------- #

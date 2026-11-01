@@ -26,6 +26,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from rag_parser.core.errors import ConfigurationError
 from rag_parser.core.ports import (
     RetrievalFilters,
     SearchHit,
@@ -36,6 +37,10 @@ from rag_parser.core.ports import (
 
 SESSION_ID = "contract-session"
 OTHER_SESSION_ID = "contract-session-other"
+TENANT_ID = "tenant-1"
+OTHER_TENANT_ID = "tenant-2"
+SPACE_ID = "space-1"
+OTHER_SPACE_ID = "space-2"
 DOC_A = "doc-a"
 DOC_B = "doc-b"
 
@@ -77,7 +82,7 @@ class VectorStoreContract:
         return store
 
     def _dimension(self, store: VectorStore) -> int:
-        return store.stats(RetrievalFilters(session_id=SESSION_ID)).dimension
+        return store.stats(RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)).dimension
 
     @staticmethod
     def _point(
@@ -99,8 +104,8 @@ class VectorStoreContract:
             "document_version": 1,
             "sequence": sequence,
             "session_id": session_id,
-            "tenant_id": "tenant-1",
-            "space_id": "space-1",
+            "tenant_id": TENANT_ID,
+            "space_id": SPACE_ID,
             "block_type": block_type,
             "parent_id": document_id,
             "breadcrumb": None,
@@ -130,7 +135,7 @@ class VectorStoreContract:
         store.ensure_collection()
         store.ensure_collection()
 
-        stats = store.stats(RetrievalFilters(session_id=SESSION_ID))
+        stats = store.stats(RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID))
 
         assert stats.points == 0
         assert stats.dimension > 0
@@ -155,10 +160,10 @@ class VectorStoreContract:
         ]
 
         assert store.upsert(points) == 3
-        assert store.stats(RetrievalFilters(session_id=SESSION_ID)).points == 3
+        assert store.stats(RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)).points == 3
         # Повторный upsert тех же id — замена, а не дубликаты.
         assert store.upsert(points) == 3
-        assert store.stats(RetrievalFilters(session_id=SESSION_ID)).points == 3
+        assert store.stats(RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)).points == 3
 
     def test_upsert_same_id_replaces_payload(self) -> None:
         store = self._empty_store()
@@ -174,10 +179,10 @@ class VectorStoreContract:
             [self._point(point_id, dense, sparse, text="новый текст", sequence=0)]
         )
 
-        hits = store.search(dense, RetrievalFilters(session_id=SESSION_ID), top_k=10)
+        hits = store.search(dense, RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID), top_k=10)
         assert len(hits) == 1
         assert hits[0].payload["text"] == "новый текст"
-        assert store.stats(RetrievalFilters(session_id=SESSION_ID)).points == 1
+        assert store.stats(RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)).points == 1
 
     # ------------------------------------------------------------------ #
     # 3. search: порядок, лимит, payload, chunk_id
@@ -211,7 +216,7 @@ class VectorStoreContract:
         ]
         store.upsert(points)
 
-        hits = store.search(query, RetrievalFilters(session_id=SESSION_ID), top_k=2)
+        hits = store.search(query, RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID), top_k=2)
 
         assert len(hits) == 2
         assert all(isinstance(hit, SearchHit) for hit in hits)
@@ -253,7 +258,7 @@ class VectorStoreContract:
         )
         store.upsert([best, dense_only, sparse_only])
 
-        filters = RetrievalFilters(session_id=SESSION_ID)
+        filters = RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
         hits = store.search_hybrid(dense, sparse, filters, top_k=3, prefetch=10)
         repeated = store.search_hybrid(dense, sparse, filters, top_k=3, prefetch=10)
 
@@ -286,11 +291,13 @@ class VectorStoreContract:
 
         store.upsert([point(DOC_A, index) for index in range(3)])
         store.upsert([point(DOC_B, index) for index in range(2)])
-        filters = RetrievalFilters(session_id=SESSION_ID)
+        filters = RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
         assert store.stats(filters).points == 5
 
         removed = store.delete(
-            RetrievalFilters(session_id=SESSION_ID, document_id=DOC_A)
+            RetrievalFilters.scoped(
+                SESSION_ID, TENANT_ID, SPACE_ID, document_id=DOC_A
+            )
         )
 
         assert removed == 3
@@ -298,14 +305,18 @@ class VectorStoreContract:
         assert (
             store.search(
                 self._vector(dimension, [1.0]),
-                RetrievalFilters(session_id=SESSION_ID, document_id=DOC_A),
+                RetrievalFilters.scoped(
+                    SESSION_ID, TENANT_ID, SPACE_ID, document_id=DOC_A
+                ),
                 top_k=10,
             )
             == []
         )
         assert (
             store.delete(
-                RetrievalFilters(session_id=SESSION_ID, document_id="no-such-doc")
+                RetrievalFilters.scoped(
+                    SESSION_ID, TENANT_ID, SPACE_ID, document_id="no-such-doc"
+                )
             )
             == 0
         )
@@ -337,7 +348,7 @@ class VectorStoreContract:
         )
         store.upsert([mine, mine_table, foreign])
 
-        my_filters = RetrievalFilters(session_id=SESSION_ID)
+        my_filters = RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
         dense_hits = store.search(vector, my_filters, top_k=10)
         hybrid_hits = store.search_hybrid(vector, sparse, my_filters, top_k=10)
 
@@ -345,12 +356,14 @@ class VectorStoreContract:
         assert {hit.payload["session_id"] for hit in hybrid_hits} == {SESSION_ID}
         assert store.stats(my_filters).points == 2
         assert (
-            store.stats(RetrievalFilters(session_id=OTHER_SESSION_ID)).points == 1
+            store.stats(RetrievalFilters.scoped(OTHER_SESSION_ID, TENANT_ID, SPACE_ID)).points == 1
         )
 
         table_hits = store.search(
             vector,
-            RetrievalFilters(session_id=SESSION_ID, block_types=("table",)),
+            RetrievalFilters.scoped(
+                SESSION_ID, TENANT_ID, SPACE_ID, block_types=("table",)
+            ),
             top_k=10,
         )
         assert [hit.chunk_id for hit in table_hits] == [str(mine_table.id)]
@@ -395,11 +408,13 @@ class VectorStoreContract:
         )
         store.upsert([foreign, table, text])
 
-        mine = RetrievalFilters(session_id=SESSION_ID)
+        mine = RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
         assert [hit.chunk_id for hit in store.search(query, mine, top_k=1)] == [
             str(table.id)
         ]
-        text_filters = RetrievalFilters(session_id=SESSION_ID, block_types=("text",))
+        text_filters = RetrievalFilters.scoped(
+            SESSION_ID, TENANT_ID, SPACE_ID, block_types=("text",)
+        )
         assert [hit.chunk_id for hit in store.search(query, text_filters, top_k=1)] == [
             str(text.id)
         ]
@@ -431,14 +446,14 @@ class VectorStoreContract:
         # Входная последовательность не пересобрана/не очищена хранилищем.
         assert len(points) == 1 and points[0] is point
 
-        hits = store.search(dense, RetrievalFilters(session_id=SESSION_ID), top_k=10)
+        hits = store.search(dense, RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID), top_k=10)
         assert hits[0].payload["text"] == "текст"
         assert hits[0].payload["nested"]["tags"] == ["a"]
 
         # Мутация payload из хита не меняет хранилище.
         hits[0].payload["text"] = "мутация хита"
         hits[0].payload["nested"]["tags"].append("c")
-        again = store.search(dense, RetrievalFilters(session_id=SESSION_ID), top_k=10)
+        again = store.search(dense, RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID), top_k=10)
         assert again[0].payload["text"] == "текст"
         assert again[0].payload["nested"]["tags"] == ["a"]
 
@@ -461,7 +476,7 @@ class VectorStoreContract:
                 ),
             ]
         )
-        filters = RetrievalFilters(session_id=SESSION_ID)
+        filters = RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
 
         assert store.search(vector, filters, top_k=0) == []
         assert store.search_hybrid(vector, sparse, filters, top_k=0) == []
@@ -471,3 +486,237 @@ class VectorStoreContract:
         assert len(store.search(vector, filters, top_k=100)) == 2
         hybrid = store.search_hybrid(vector, sparse, filters, top_k=100, prefetch=100)
         assert len(hybrid) == 2
+
+    # ------------------------------------------------------------------ #
+    # 9. Обязательный скоуп tenant/space (M-01)
+    # ------------------------------------------------------------------ #
+    @pytest.mark.parametrize("method", ["search", "search_hybrid", "delete", "stats"])
+    @pytest.mark.parametrize(
+        ("filters", "field"),
+        [
+            pytest.param(
+                RetrievalFilters(session_id=SESSION_ID),
+                "tenant_id",
+                id="missing-tenant-and-space",
+            ),
+            pytest.param(
+                RetrievalFilters(session_id=SESSION_ID, tenant_id=TENANT_ID),
+                "space_id",
+                id="missing-space",
+            ),
+            pytest.param(
+                RetrievalFilters(session_id=SESSION_ID, space_id=SPACE_ID),
+                "tenant_id",
+                id="missing-tenant",
+            ),
+            pytest.param(
+                RetrievalFilters(session_id=SESSION_ID, tenant_id="", space_id=SPACE_ID),
+                "tenant_id",
+                id="empty-tenant",
+            ),
+            pytest.param(
+                RetrievalFilters(
+                    session_id=SESSION_ID, tenant_id=TENANT_ID, space_id="   "
+                ),
+                "space_id",
+                id="blank-space",
+            ),
+        ],
+    )
+    def test_incomplete_scope_is_rejected_by_every_method(
+        self, method: str, filters: RetrievalFilters, field: str
+    ) -> None:
+        """Фильтр без tenant/space — ``ConfigurationError`` во всех путях.
+
+        Иначе поиск молча деградирует до session-scoped и выдаёт точки
+        соседнего tenant/space внутри одной сессии (M-01).
+        """
+        store = self._empty_store()
+        dimension = self._dimension(store)
+        vector = self._vector(dimension, [1.0])
+        sparse = self._sparse(a=1.0)
+        store.upsert([self._point(uuid4(), vector, sparse, sequence=0)])
+
+        calls = {
+            "search": lambda: store.search(vector, filters, top_k=5),
+            "search_hybrid": lambda: store.search_hybrid(
+                vector, sparse, filters, top_k=5
+            ),
+            "delete": lambda: store.delete(filters),
+            "stats": lambda: store.stats(filters),
+        }
+
+        with pytest.raises(ConfigurationError, match=field):
+            calls[method]()
+        # Неполный фильтр не должен ничего удалить/изменить.
+        assert store.stats(RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)).points == 1
+
+    def test_filters_isolate_tenant_and_space_within_session(self) -> None:
+        """В одной сессии tenant/space разграничивают выдачу (positive + negative)."""
+        store = self._empty_store()
+        dimension = self._dimension(store)
+        vector = self._vector(dimension, [1.0])
+        sparse = self._sparse(a=1.0)
+
+        mine = self._point(uuid4(), vector, sparse, sequence=0)
+        other_tenant = self._point(
+            uuid4(),
+            vector,
+            sparse,
+            sequence=1,
+            extra={"tenant_id": OTHER_TENANT_ID},
+        )
+        other_space = self._point(
+            uuid4(),
+            vector,
+            sparse,
+            sequence=2,
+            extra={"space_id": OTHER_SPACE_ID},
+        )
+        store.upsert([mine, other_tenant, other_space])
+
+        my_filters = RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
+
+        assert [hit.chunk_id for hit in store.search(vector, my_filters, 10)] == [
+            str(mine.id)
+        ]
+        assert [
+            hit.chunk_id
+            for hit in store.search_hybrid(vector, sparse, my_filters, top_k=10)
+        ] == [str(mine.id)]
+        assert store.stats(my_filters).points == 1
+        assert [hit.payload["tenant_id"] for hit in store.search(vector, my_filters, 10)] == [
+            TENANT_ID
+        ]
+
+        # Negative: соседний tenant той же сессии видит только свою точку.
+        neighbour_tenant = RetrievalFilters.scoped(
+            SESSION_ID, OTHER_TENANT_ID, SPACE_ID
+        )
+        assert [hit.chunk_id for hit in store.search(vector, neighbour_tenant, 10)] == [
+            str(other_tenant.id)
+        ]
+        assert store.stats(neighbour_tenant).points == 1
+
+        # Negative: соседний space того же tenant — только своя точка.
+        neighbour_space = RetrievalFilters.scoped(
+            SESSION_ID, TENANT_ID, OTHER_SPACE_ID
+        )
+        assert [hit.chunk_id for hit in store.search(vector, neighbour_space, 10)] == [
+            str(other_space.id)
+        ]
+
+        # delete не смешивает tenant: удаляет ровно одну точку соседа.
+        assert store.delete(neighbour_tenant) == 1
+        assert store.stats(my_filters).points == 1
+        assert store.stats(neighbour_space).points == 1
+
+    # ------------------------------------------------------------------ #
+    # 10. L-01: нефинитный запрос отвергается до ранжирования
+    # ------------------------------------------------------------------ #
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+    def test_non_finite_query_is_rejected(self, bad: float) -> None:
+        """``nan``/``inf`` в запросе — ошибка, а не «лучший скор» для всех."""
+        store = self._empty_store()
+        dimension = self._dimension(store)
+        vector = self._vector(dimension, [1.0])
+        sparse = self._sparse(a=1.0)
+        store.upsert([self._point(uuid4(), vector, sparse, sequence=0)])
+        filters = RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
+        query = tuple([bad] + [0.0] * (dimension - 1))
+
+        with pytest.raises(ConfigurationError, match="non-finite"):
+            store.search(query, filters, top_k=5)
+        with pytest.raises(ConfigurationError, match="non-finite"):
+            store.search_hybrid(query, sparse, filters, top_k=5)
+
+    def test_non_finite_sparse_query_is_rejected(self) -> None:
+        """Нефинитный sparse-вес запроса — ``ConfigurationError`` (L-01)."""
+        store = self._empty_store()
+        dimension = self._dimension(store)
+        vector = self._vector(dimension, [1.0])
+        store.upsert(
+            [self._point(uuid4(), vector, self._sparse(a=1.0), sequence=0)]
+        )
+        filters = RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
+        broken = SparseVector(indices=(97,), values=(float("nan"),))
+
+        with pytest.raises(ConfigurationError, match="non-finite"):
+            store.search_hybrid(vector, broken, filters, top_k=5)
+
+    # ------------------------------------------------------------------ #
+    # 11. L-03: payload точки валидируется на записи
+    # ------------------------------------------------------------------ #
+    @pytest.mark.parametrize(
+        "missing",
+        ["chunk_id", "document_id", "session_id", "sequence", "text"],
+    )
+    def test_upsert_rejects_payload_without_required_keys(self, missing: str) -> None:
+        """Payload без ключа A.3 не принимается, хранилище не меняется."""
+        store = self._empty_store()
+        dimension = self._dimension(store)
+        point = self._point(
+            uuid4(), self._vector(dimension, [1.0]), self._sparse(a=1.0)
+        )
+        payload = {
+            key: value for key, value in point.payload.items() if key != missing
+        }
+        broken = VectorPoint(
+            id=point.id, dense=point.dense, sparse=point.sparse, payload=payload
+        )
+
+        with pytest.raises(ConfigurationError, match=missing):
+            store.upsert([broken])
+        assert (
+            store.stats(RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)).points
+            == 0
+        )
+
+    @pytest.mark.parametrize("blank", ["", "   ", "\t\n"])
+    def test_upsert_rejects_blank_payload_session_id(self, blank: str) -> None:
+        """``session_id`` в payload — непустая строка (иначе точка невидима)."""
+        store = self._empty_store()
+        dimension = self._dimension(store)
+        point = self._point(
+            uuid4(),
+            self._vector(dimension, [1.0]),
+            self._sparse(a=1.0),
+            extra={"session_id": blank},
+        )
+
+        with pytest.raises(ConfigurationError, match="session_id"):
+            store.upsert([point])
+        assert (
+            store.stats(RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)).points
+            == 0
+        )
+
+    # ------------------------------------------------------------------ #
+    # 12. L-04: дедупликация по payload["chunk_id"], а не по point.id
+    # ------------------------------------------------------------------ #
+    def test_search_dedupes_by_payload_chunk_id(self) -> None:
+        """Две точки с разными id и одинаковым ``chunk_id`` → один хит."""
+        store = self._empty_store()
+        dimension = self._dimension(store)
+        vector = self._vector(dimension, [1.0])
+        sparse = self._sparse(a=1.0)
+        best = self._point(
+            uuid4(), vector, sparse, sequence=0, extra={"chunk_id": "same"}
+        )
+        duplicate = self._point(
+            uuid4(),
+            self._vector(dimension, [0.8, 0.2]),
+            self._sparse(a=0.5),
+            sequence=1,
+            extra={"chunk_id": "same"},
+        )
+        store.upsert([best, duplicate])
+        filters = RetrievalFilters.scoped(SESSION_ID, TENANT_ID, SPACE_ID)
+
+        dense_hits = store.search(vector, filters, top_k=10)
+        hybrid_hits = store.search_hybrid(vector, sparse, filters, top_k=10)
+
+        assert [hit.chunk_id for hit in dense_hits] == ["same"]
+        assert [hit.chunk_id for hit in hybrid_hits] == ["same"]
+        # Дедупликация — свойство выдачи, а не хранилища: обе точки сохранены.
+        assert store.stats(filters).points == 2

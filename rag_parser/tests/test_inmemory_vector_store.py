@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -19,7 +20,16 @@ import pytest
 from rag_parser.core.errors import ConfigurationError
 from rag_parser.core.ports import RetrievalFilters, SparseVector, VectorPoint
 from rag_parser.infrastructure.vector_store import InMemoryVectorStore
-from rag_parser.tests.vector_store_contract import SESSION_ID, VectorStoreContract
+from rag_parser.infrastructure.vector_store.memory import (
+    _cosine,
+    _dedupe_by_chunk_id,
+)
+from rag_parser.tests.vector_store_contract import (
+    SESSION_ID,
+    SPACE_ID,
+    TENANT_ID,
+    VectorStoreContract,
+)
 
 DIMENSION = 8
 
@@ -58,10 +68,23 @@ class TestInMemoryStoreSpecifics:
         return tuple(values + [0.0] * (DIMENSION - len(values)))
 
     @staticmethod
-    def _filters(**overrides) -> RetrievalFilters:
-        values = {"session_id": SESSION_ID}
-        values.update(overrides)
-        return RetrievalFilters(**values)
+    def _filters(
+        *,
+        session_id: str = SESSION_ID,
+        tenant_id: str = TENANT_ID,
+        space_id: str = SPACE_ID,
+        document_id: str | None = None,
+        document_version: int | None = None,
+        block_types: tuple[str, ...] = (),
+    ) -> RetrievalFilters:
+        return RetrievalFilters.scoped(
+            session_id,
+            tenant_id,
+            space_id,
+            document_id=document_id,
+            document_version=document_version,
+            block_types=block_types,
+        )
 
     def _point(
         self,
@@ -71,12 +94,16 @@ class TestInMemoryStoreSpecifics:
         extra: dict | None = None,
         sequence: int = 0,
         session_id: str = SESSION_ID,
+        tenant_id: str = TENANT_ID,
+        space_id: str = SPACE_ID,
     ) -> VectorPoint:
         point_id = uuid4()
         payload = {
             "chunk_id": str(point_id),
             "document_id": "doc-a",
             "session_id": session_id,
+            "tenant_id": tenant_id,
+            "space_id": space_id,
             "sequence": sequence,
             "text": f"текст-{sequence}",
             "block_type": "text",
@@ -144,12 +171,7 @@ class TestInMemoryStoreSpecifics:
 
     def test_upsert_rejects_wrong_dense_dimension_without_state_change(self) -> None:
         store = self._store()
-        bad = VectorPoint(
-            id=uuid4(),
-            dense=(1.0, 0.0),
-            sparse=SparseVector((97,), (1.0,)),
-            payload={"chunk_id": "c-bad", "session_id": SESSION_ID},
-        )
+        bad = self._point(dense=(1.0, 0.0))
 
         with pytest.raises(ConfigurationError, match="dimension mismatch"):
             store.upsert([bad])
@@ -164,12 +186,7 @@ class TestInMemoryStoreSpecifics:
 
     def test_upsert_rejects_malformed_sparse_vector(self) -> None:
         store = self._store()
-        point = VectorPoint(
-            id=uuid4(),
-            dense=self._vector([1.0]),
-            sparse=SparseVector(indices=(1, 2), values=(1.0,)),
-            payload={"chunk_id": "c", "session_id": SESSION_ID},
-        )
+        point = self._point(sparse=SparseVector(indices=(1, 2), values=(1.0,)))
 
         with pytest.raises(ConfigurationError, match="sparse"):
             store.upsert([point])
@@ -201,21 +218,60 @@ class TestInMemoryStoreSpecifics:
         hits = store.search(self._vector([1.0]), self._filters(), top_k=5)
         assert hits[0].payload["text"] == "второй"
 
-    def test_payload_without_chunk_id_falls_back_to_point_id(self) -> None:
+    def test_upsert_rejects_payload_without_chunk_id(self) -> None:
+        """``chunk_id`` обязателен (A.3): без него нет ключа дедупликации."""
         store = self._store()
         point = VectorPoint(
             id=uuid4(),
             dense=self._vector([1.0]),
             sparse=SparseVector((97,), (1.0,)),
-            payload={"session_id": SESSION_ID, "text": "без chunk_id"},
+            payload={
+                "document_id": "doc-a",
+                "session_id": SESSION_ID,
+                "sequence": 0,
+                "text": "без chunk_id",
+            },
         )
-        store.upsert([point])
+
+        with pytest.raises(ConfigurationError, match="chunk_id"):
+            store.upsert([point])
+        assert store.stats(self._filters()).points == 0
+
+    # --- косинус без numpy ---------------------------------------------- #
+    def test_non_finite_stored_point_is_skipped(self) -> None:
+        """Точка с ``nan``/``inf`` не участвует в выдаче, но остаётся в stats."""
+        store = self._store()
+        broken_dense = self._point(
+            dense=tuple([float("nan")] + [0.0] * (DIMENSION - 1)), sequence=0
+        )
+        broken_sparse = self._point(
+            sparse=SparseVector((97,), (float("inf"),)), sequence=1
+        )
+        healthy = self._point(sequence=2)
+        store.upsert([broken_dense, broken_sparse, healthy])
 
         hits = store.search(self._vector([1.0]), self._filters(), top_k=5)
 
-        assert hits[0].chunk_id == str(point.id)
+        assert [hit.chunk_id for hit in hits] == [str(healthy.id)]
+        assert store.stats(self._filters()).points == 3
+        hybrid = store.search_hybrid(
+            self._vector([1.0]),
+            SparseVector((97,), (1.0,)),
+            self._filters(),
+            top_k=5,
+        )
+        assert [hit.chunk_id for hit in hybrid] == [str(healthy.id)]
 
-    # --- косинус без numpy ---------------------------------------------- #
+    def test_non_finite_cosine_guards_return_zero(self) -> None:
+        """Переполнение нормы/скаляра → ``0.0``, а не ``nan`` (L-01)."""
+        assert _cosine((1e200, 0.0), (1e200, 0.0), math.inf, 1e200) == 0.0
+        assert _cosine((1e200,), (1e200,), 1e200, 1e200) == 0.0
+
+    def test_dedupe_helper_returns_empty_for_non_positive_limit(self) -> None:
+        """``assert`` заменён явной проверкой: инвариант жив и под ``-O`` (L-04)."""
+        assert _dedupe_by_chunk_id([], 0) == []
+        assert _dedupe_by_chunk_id([], -5) == []
+
     def test_zero_vector_scores_zero_without_division_error(self) -> None:
         store = self._store()
         zero = self._point(dense=self._vector(), sequence=0)
@@ -291,11 +347,12 @@ class TestInMemoryStoreSpecifics:
         foreign = self._point(sequence=1, session_id="other-session")
         store.upsert([mine, foreign])
 
-        removed = store.delete(RetrievalFilters(session_id="other-session"))
+        other = RetrievalFilters.scoped("other-session", TENANT_ID, SPACE_ID)
+        removed = store.delete(other)
 
         assert removed == 1
         assert store.stats(self._filters()).points == 1
-        assert store.stats(RetrievalFilters(session_id="other-session")).points == 0
+        assert store.stats(other).points == 0
 
     # --- hybrid --------------------------------------------------------- #
     def test_empty_sparse_query_falls_back_to_dense_branch(self) -> None:

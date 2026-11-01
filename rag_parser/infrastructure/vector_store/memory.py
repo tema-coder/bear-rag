@@ -11,9 +11,14 @@
   вызывающий не может изменить состояние хранилища, а хранилище — объекты
   вызывающего;
 * косинус считается stdlib-``math`` (numpy не нужен), нулевой вектор даёт
-  ``0.0`` вместо ``ZeroDivisionError``;
-* ``session_id`` обязателен и непуст (RISK-6, L-01 аудита I0): пустая строка
-  → ``ConfigurationError``;
+  ``0.0`` вместо ``ZeroDivisionError``; нефинитные значения (``nan``/``inf``)
+  в запросе отвергаются, а точки с нефинитными векторами не участвуют в
+  ранжировании (L-01);
+* скоуп ``session_id``/``tenant_id``/``space_id`` обязателен и проверяется
+  **до** чтения точек (RISK-6, M-01): неполный фильтр → ``ConfigurationError``,
+  никаких дефолтов из ENV и ``getattr``-фолбэков;
+* ``upsert`` проверяет обязательные ключи payload A.3 (L-03) и не меняет
+  состояние при ошибке;
 * ``delete`` возвращает **точное** число удалённых точек (в Qdrant для этого
   нужен ``count`` до ``delete``, §A.8).
 
@@ -38,6 +43,11 @@ from rag_parser.core.ports import (
     VectorPoint,
     VectorStore,
 )
+from rag_parser.infrastructure.vector_store.filters import (
+    check_filters,
+    check_payload,
+    matches,
+)
 from rag_parser.infrastructure.vector_store.rrf import DEFAULT_RRF_K, fuse_rrf
 from rag_parser.infrastructure.vector_store.schema import CollectionSpec, collection_spec
 
@@ -58,36 +68,24 @@ class _StoreSettings(Protocol):
 
 @dataclass(frozen=True)
 class _StoredPoint:
-    """Внутренняя запись: входные данные уже скопированы и нормализованы."""
+    """Внутренняя запись: входные данные уже скопированы и нормализованы.
+
+    ``finite`` — все компоненты dense и sparse конечны (``nan``/``inf`` нет):
+    такие точки не участвуют в ранжировании (L-01), но остаются в хранилище
+    и учитываются ``stats``.
+    """
 
     id: UUID
     dense: tuple[float, ...]
     sparse: SparseVector
     payload: dict[str, Any]
     norm: float
+    finite: bool
 
 
-def _check_filters(filters: RetrievalFilters) -> None:
-    """Валидирует обязательный ``session_id`` (RISK-6)."""
-    session_id = getattr(filters, "session_id", None)
-    if not isinstance(session_id, str) or not session_id.strip():
-        raise ConfigurationError(
-            "RetrievalFilters.session_id is required and must be a non-empty "
-            f"string; got {session_id!r}"
-        )
-
-
-def _matches(payload: dict[str, Any], filters: RetrievalFilters) -> bool:
-    """Единая функция фильтрации точек (A.3): все поля — жёсткое равенство."""
-    if payload.get("session_id") != filters.session_id:
-        return False
-    for key in ("tenant_id", "space_id", "document_id", "document_version"):
-        expected = getattr(filters, key)
-        if expected is not None and payload.get(key) != expected:
-            return False
-    if filters.block_types and payload.get("block_type") not in filters.block_types:
-        return False
-    return True
+def _all_finite(values: Sequence[float]) -> bool:
+    """Все компоненты конечны (``math.isfinite``); ``nan``/``inf`` → False."""
+    return all(math.isfinite(value) for value in values)
 
 
 def _chunk_id(point: _StoredPoint) -> str:
@@ -106,28 +104,46 @@ def _cosine(
     left_norm: float,
     right_norm: float,
 ) -> float:
-    """Косинус без numpy; нулевой вектор → ``0.0`` (без исключения)."""
+    """Косинус без numpy; нулевой вектор → ``0.0`` (без исключения).
+
+    Нефинитный результат (переполнение нормы, ``nan`` во входе) тоже даёт
+    ``0.0``: точка не должна получать максимальный скор из-за ``nan``
+    (`min(1.0, nan) == 1.0`, L-01 аудита I3-T1).
+    """
     if left_norm == 0.0 or right_norm == 0.0:
+        return 0.0
+    if not (math.isfinite(left_norm) and math.isfinite(right_norm)):
         return 0.0
     dot = sum(a * b for a, b in zip(left, right))
     value = dot / (left_norm * right_norm)
+    if not math.isfinite(value):
+        return 0.0
     # Плавающий шум может дать 1.0000000000000002 — держим диапазон [-1, 1],
     # как это делает Qdrant.
     return max(-1.0, min(1.0, value))
 
 
 def _coerce_vector(vector: Sequence[float], dimension: int) -> tuple[float, ...]:
-    """Копия запросного вектора + проверка размерности (ConfigurationError)."""
+    """Копия запросного вектора + размерность и конечность (ConfigurationError)."""
     values = tuple(float(value) for value in vector)
     if len(values) != dimension:
         raise ConfigurationError(
             f"dense vector dimension mismatch: expected {dimension}, got {len(values)}"
         )
+    if not _all_finite(values):
+        raise ConfigurationError(
+            "dense query vector contains non-finite components (nan/inf)"
+        )
     return values
 
 
 def _sparse_query_map(sparse: SparseVector) -> dict[int, float]:
-    """Индекс → вес запроса; повторный индекс суммируется (не мутируя вход)."""
+    """Индекс → вес запроса; повторный индекс суммируется (не мутируя вход).
+
+    Raises:
+        ConfigurationError: рассогласованные ``indices``/``values`` или
+            нефинитный вес (L-01: иначе вся ветка получает ``nan``-скоры).
+    """
     if len(sparse.indices) != len(sparse.values):
         raise ConfigurationError(
             "sparse vector is malformed: "
@@ -135,8 +151,13 @@ def _sparse_query_map(sparse: SparseVector) -> dict[int, float]:
         )
     query: dict[int, float] = {}
     for index, value in zip(sparse.indices, sparse.values):
+        weight = float(value)
+        if not math.isfinite(weight):
+            raise ConfigurationError(
+                "sparse query vector contains non-finite components (nan/inf)"
+            )
         key = int(index)
-        query[key] = query.get(key, 0.0) + float(value)
+        query[key] = query.get(key, 0.0) + weight
     return query
 
 
@@ -147,7 +168,7 @@ def _sparse_dot(query: dict[int, float], stored: SparseVector) -> float:
         weight = query.get(int(index))
         if weight:
             total += weight * float(value)
-    return total
+    return total if math.isfinite(total) else 0.0
 
 
 def _dedupe_by_chunk_id(
@@ -156,9 +177,12 @@ def _dedupe_by_chunk_id(
 ) -> list[tuple[_StoredPoint, float]]:
     """Оставляет первое (лучшее) вхождение каждого ``chunk_id`` и режет лимит.
 
-    Вызывающий гарантирует ``limit > 0`` (иначе ветка не строится вовсе).
+    Ключ дедупликации — ``payload["chunk_id"]``, а не ``point.id`` (L-04):
+    одна и та же сущность может прийти в двух версиях/коллекциях. ``limit <= 0``
+    даёт пустой список и в ``-O``-сборке (никаких ``assert``, L-04/B101).
     """
-    assert limit > 0, "limit must be positive: guarded by the caller"
+    if limit <= 0:
+        return []
     seen: set[str] = set()
     result: list[tuple[_StoredPoint, float]] = []
     for point, score in ranked:
@@ -230,8 +254,12 @@ class InMemoryVectorStore(VectorStore):
         return self._fix_dimension().dimension
 
     def _matching(self, filters: RetrievalFilters) -> list[_StoredPoint]:
-        _check_filters(filters)
-        return [point for point in self._points.values() if _matches(point.payload, filters)]
+        check_filters(filters)
+        return [
+            point
+            for point in self._points.values()
+            if matches(point.payload, filters)
+        ]
 
     def _rank_dense(
         self,
@@ -245,6 +273,7 @@ class InMemoryVectorStore(VectorStore):
         scored = [
             (point, _cosine(query, point.dense, query_norm, point.norm))
             for point in self._matching(filters)
+            if point.finite
         ]
         scored.sort(key=lambda item: (-item[1], _chunk_id(item[0]), str(item[0].id)))
         return _dedupe_by_chunk_id(scored, limit)
@@ -262,6 +291,7 @@ class InMemoryVectorStore(VectorStore):
         scored = [
             (point, _sparse_dot(weights, point.sparse))
             for point in self._matching(filters)
+            if point.finite
         ]
         # Нулевое пересечение — не совпадение: в лексической ветке такие точки
         # не должны получать RRF-вклад за «позицию».
@@ -283,10 +313,19 @@ class InMemoryVectorStore(VectorStore):
         счётчик равен числу уникальных id, а не длине последовательности.
         Входной payload глубоко копируется: последующая мутация словаря
         вызывающим хранилище не меняет.
+
+        Raises:
+            ConfigurationError: в payload нет обязательных ключей A.3
+                (`L-03`: ``chunk_id``, ``document_id``, ``session_id``,
+                ``sequence``, ``text``), ``session_id`` пуст, размерность
+                dense не совпадает со схемой или sparse-вектор рассогласован.
+                При любой ошибке состояние хранилища не меняется.
         """
         dimension = self._fix_dimension().dimension
         prepared: dict[UUID, _StoredPoint] = {}
         for point in points:
+            payload = copy.deepcopy(dict(point.payload))
+            check_payload(payload)
             dense = tuple(float(value) for value in point.dense)
             if len(dense) != dimension:
                 raise ConfigurationError(
@@ -299,15 +338,15 @@ class InMemoryVectorStore(VectorStore):
                     f"sparse vector of point {point.id} is malformed: "
                     f"{len(sparse.indices)} indices vs {len(sparse.values)} values"
                 )
+            indices = tuple(int(index) for index in sparse.indices)
+            values = tuple(float(value) for value in sparse.values)
             prepared[point.id] = _StoredPoint(
                 id=point.id,
                 dense=dense,
-                sparse=SparseVector(
-                    indices=tuple(int(index) for index in sparse.indices),
-                    values=tuple(float(value) for value in sparse.values),
-                ),
-                payload=copy.deepcopy(dict(point.payload)),
+                sparse=SparseVector(indices=indices, values=values),
+                payload=payload,
                 norm=_norm(dense),
+                finite=_all_finite(dense) and _all_finite(values),
             )
         self._points.update(prepared)
         return len(prepared)
@@ -325,8 +364,15 @@ class InMemoryVectorStore(VectorStore):
         filters: RetrievalFilters,
         top_k: int,
     ) -> list[SearchHit]:
-        """Dense-поиск top-k по косинусу."""
-        _check_filters(filters)
+        """Dense-поиск top-k по косинусу.
+
+        Скоуп фильтра (``session_id``/``tenant_id``/``space_id``) проверяется
+        **до** чтения точек. Выдача дедуплицируется по
+        ``payload["chunk_id"]`` (а не по ``point.id``): две точки с разными id,
+        но одинаковым ``chunk_id`` дают один хит (L-04). Нефинитный
+        запрос-вектор — ``ConfigurationError`` (L-01).
+        """
+        check_filters(filters)
         query = _coerce_vector(vector, self._fix_dimension().dimension)
         ranked = self._rank_dense(query, filters, top_k)
         return [
@@ -348,8 +394,14 @@ class InMemoryVectorStore(VectorStore):
         prefetch: int = 50,
         rrf_k: int = DEFAULT_RRF_K,
     ) -> list[SearchHit]:
-        """Dense top-prefetch + sparse top-prefetch, слитые клиентским RRF."""
-        _check_filters(filters)
+        """Dense top-prefetch + sparse top-prefetch, слитые клиентским RRF.
+
+        Обе ветки строятся на одном и том же отфильтрованном наборе (полный
+        скоуп обязателен), а результат дедуплицируется по
+        ``payload["chunk_id"]`` до слияния RRF (L-04). Нефинитный
+        dense- или sparse-запрос — ``ConfigurationError`` (L-01).
+        """
+        check_filters(filters)
         query = _coerce_vector(dense, self._fix_dimension().dimension)
         if top_k <= 0:
             return []

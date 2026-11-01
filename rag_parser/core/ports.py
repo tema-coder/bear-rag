@@ -1,7 +1,8 @@
 """Порты векторного контура: DTO и ABC.
 
 Единственный источник контрактов для embedding / sparse / rerank / vector store
-(Приложение A.1 ТЗ ``embedding-qdrant-mvp``). Модуль зависит только от stdlib:
+(Приложение A.1 ТЗ ``embedding-qdrant-mvp``). Runtime-зависимости — только
+stdlib и :mod:`rag_parser.core.errors` (тоже stdlib-only, без ``pydantic``):
 никаких runtime-импортов ``numpy``, ``torch``, ``transformers``,
 ``qdrant_client``, ``pydantic`` (TECH-9).
 
@@ -15,6 +16,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Literal, Sequence
 from uuid import UUID
+
+from rag_parser.core.errors import ConfigurationError
 
 __all__ = [
     "EmbeddingProvider",
@@ -55,7 +58,15 @@ class ModelInfo:
 
 @dataclass(frozen=True)
 class RetrievalFilters:
-    """Фильтры поиска; ``session_id`` обязателен (RISK-6)."""
+    """Фильтры поиска; обязательный скоуп — ``session_id``/``tenant_id``/``space_id``.
+
+    Конструктор остаётся совместимым с прежними вызовами (``tenant_id`` и
+    ``space_id`` опциональны на уровне DTO), но каждая реализация
+    ``VectorStore`` обязана отвергать неполный скоуп до чтения данных
+    (``ConfigurationError``, M-01 ``security-I3-T1``). Предпочтительный способ
+    создания фильтра — :meth:`scoped`: он валидирует скоуп сразу и не даёт
+    «тихому» откату к session-scoped выдаче.
+    """
 
     session_id: str                      # обязателен, None запрещён
     tenant_id: str | None = None
@@ -63,6 +74,42 @@ class RetrievalFilters:
     document_id: str | None = None
     document_version: int | None = None
     block_types: tuple[str, ...] = ()
+
+    @classmethod
+    def scoped(
+        cls,
+        session_id: str,
+        tenant_id: str,
+        space_id: str,
+        *,
+        document_id: str | None = None,
+        document_version: int | None = None,
+        block_types: Sequence[str] = (),
+    ) -> "RetrievalFilters":
+        """Фильтр с полным скоупом; пустой ``session_id``/``tenant_id``/``space_id`` → ``ConfigurationError``.
+
+        Хранилище не подставляет значения скоупа и не читает ENV: скоуп
+        приходит из вызывающего слоя (use case, I3-T4/T5) уже авторизованным.
+        """
+        scope = (
+            ("session_id", session_id),
+            ("tenant_id", tenant_id),
+            ("space_id", space_id),
+        )
+        for name, value in scope:
+            if not isinstance(value, str) or not value.strip():
+                raise ConfigurationError(
+                    f"RetrievalFilters.{name} is required and must be a "
+                    f"non-empty string; got {value!r}"
+                )
+        return cls(
+            session_id=session_id,
+            tenant_id=tenant_id,
+            space_id=space_id,
+            document_id=document_id,
+            document_version=document_version,
+            block_types=tuple(block_types),
+        )
 
 
 @dataclass(frozen=True)
