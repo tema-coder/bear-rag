@@ -85,6 +85,28 @@ def process(
         preview_tree = (
             truncate(result.tree).to_dict() if result.tree is not None else None
         )
+        # REQ-14/AC-7: вкладка «Индекс / Поиск» читает документы из
+        # document_store. Формат записи повторяет POST /api/parse: чанки —
+        # словари (chunk.to_dict()), чтобы их понимали chunks_from_dicts и
+        # index_document. В session_state по-прежнему уходят объекты Chunk:
+        # старые вкладки («Чанки», «Скачать») работают с атрибутами.
+        #
+        # Импорт ленивый: ``import rag_parser.frontend.app`` не должен тянуть
+        # FastAPI-слой (TECH-9, REQ-24) — тест проверяет отсутствие
+        # ``fastapi`` в sys.modules.
+        from rag_parser.api.dependencies import document_store
+
+        document_store.add(
+            {
+                "document_id": result.document_id,
+                "filename": upload.name,
+                "format": result.format,
+                "markdown": result.markdown,
+                "metadata": result.metadata,
+                "chunks": [chunk.to_dict() for chunk in chunks or []],
+                "tree": preview_tree,
+            }
+        )
         return {
             "document_id": result.document_id,
             "filename": upload.name,
