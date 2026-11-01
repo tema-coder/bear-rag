@@ -7,9 +7,11 @@
 #   deploy/scripts/setup-embeddings.sh --check-only   # smoke, без установки
 #   deploy/scripts/setup-embeddings.sh install        # полный порядок установки
 #
-# Верхние границы совпадают с rag_parser/constraints.txt; CPU-колесо torch
-# ставится отдельным шагом скрипта (--index-url в этом файле запрещён:
-# pip применил бы его ко всем пакетам, а pip-audit не разбирает inline-опции).
+# Верхние границы совпадают с rag_parser/constraints.txt. CPU-колесо torch
+# ставится ПЕРВЫМ шагом скрипта
+# (`pip install "torch>=2.1.0,<3" --index-url https://download.pytorch.org/whl/cpu`,
+# паритет с rag_parser/requirements.txt). В этом файле `--index-url` запрещён:
+# pip применил бы его ко всем пакетам, а pip-audit не разбирает inline-опции.
 #
 # ВАЖНО (B4/M-03): numpy НЕ пинится здесь file-локально. chonkie>=1.6 в
 # метаданных требует numpy>=2.0.0, поэтому `numpy==1.26.4` в этом файле даёт

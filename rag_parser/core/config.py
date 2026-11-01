@@ -128,6 +128,9 @@ class Settings(BaseSettings):
     EMBEDDING_MODEL_NAME: str = "Qwen/Qwen3-Embedding-0.6B"
     # M-01: commit SHA/тег HF-репозитория; пусто — ветка по умолчанию.
     EMBEDDING_REVISION: str = ""
+    # M-01 (I2-T7b): 1 — отказ старта, если любой из *_REVISION пуст
+    # (prod-профиль). 0 — предупреждение в логе при загрузке весов.
+    HF_REQUIRE_PINNED_REVISION: bool = False
     # Размерность; смена требует пересоздания коллекции Qdrant.
     EMBEDDING_DIM: int = 1024
     EMBEDDING_DEVICE: str = "auto"  # auto | cpu | cuda

@@ -36,6 +36,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from rag_parser.core.config import Settings, settings as default_settings
 from rag_parser.core.errors import ModelUnavailableError
 from rag_parser.core.ports import ModelInfo, Reranker
+from rag_parser.infrastructure.hf_revision import (
+    resolve_hf_revision,
+    warn_mutable_ref,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -316,9 +320,16 @@ class Qwen3Reranker(Reranker):
         self._no_id: Optional[int] = None
         self._yes_id: Optional[int] = None
         # M-01: ENV-revision виден в info() ещё до загрузки весов.
-        self._revision: Optional[str] = (
-            str(self._settings.RERANKER_REVISION).strip() or None
+        # I2-T7b: при HF_REQUIRE_PINNED_REVISION=1 пустой ENV — отказ старта
+        # здесь, до любого обращения к HF Hub (единая точка проверки).
+        self._env_revision: Optional[str] = resolve_hf_revision(
+            self._settings,
+            self._settings.RERANKER_REVISION,
+            "RERANKER_REVISION",
+            role=_ROLE,
+            model_name=self.model_name,
         )
+        self._revision: Optional[str] = self._env_revision
 
     @property
     def model_name(self) -> str:
@@ -402,7 +413,10 @@ class Qwen3Reranker(Reranker):
             torch_dtype = getattr(torch, dtype_name)
             token = self._settings.HF_TOKEN.get_secret_value() or None
             # M-01 / bandit B615: revision обязателен (None = ветка по умолчанию).
-            revision = str(self._settings.RERANKER_REVISION).strip() or None
+            # Значение проверено в конструкторе (I2-T7b); здесь только warning.
+            revision = self._env_revision
+            if revision is None:
+                warn_mutable_ref("RERANKER_REVISION", model_name=model_name)
 
             try:
                 tokenizer = AutoTokenizer.from_pretrained(

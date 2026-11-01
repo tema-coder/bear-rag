@@ -33,6 +33,10 @@ from typing import Any, Dict, List, Optional, Sequence
 from rag_parser.core.config import Settings, settings as default_settings
 from rag_parser.core.errors import ConfigurationError, ModelUnavailableError
 from rag_parser.core.ports import ModelInfo, SparseEncoder, SparseVector
+from rag_parser.infrastructure.hf_revision import (
+    resolve_hf_revision,
+    warn_mutable_ref,
+)
 from rag_parser.infrastructure.sparse._common import finalize_sparse
 
 logger = logging.getLogger(__name__)
@@ -109,9 +113,16 @@ class NeuralSparseEncoder(SparseEncoder):
         self._model: Any = None
         self._idf: Optional[Dict[str, float]] = None
         # M-01: ENV-revision виден в info() ещё до загрузки весов.
-        self._revision: Optional[str] = (
-            str(self._settings.SPARSE_REVISION).strip() or None
+        # I2-T7b: при HF_REQUIRE_PINNED_REVISION=1 пустой ENV — отказ старта
+        # здесь, до любого обращения к HF Hub (единая точка проверки).
+        self._env_revision: Optional[str] = resolve_hf_revision(
+            self._settings,
+            self._settings.SPARSE_REVISION,
+            "SPARSE_REVISION",
+            role=_SPARSE_ROLE,
+            model_name=self.model_name,
         )
+        self._revision: Optional[str] = self._env_revision
 
     # ------------------------------------------------------------------ #
     # Контракт SparseEncoder
@@ -228,7 +239,11 @@ class NeuralSparseEncoder(SparseEncoder):
             tokenizer_cls = _import_transformers("AutoTokenizer", model_name)
             token = self._settings.HF_TOKEN.get_secret_value() or None
             # M-01 / bandit B615: revision обязателен (None = ветка по умолчанию).
-            revision = str(self._settings.SPARSE_REVISION).strip() or None
+            # I2-T7b: значение проверено в конструкторе; warning — один раз
+            # на первую загрузку (токенайзер грузится и для query-пути по idf).
+            revision = self._env_revision
+            if revision is None:
+                warn_mutable_ref("SPARSE_REVISION", model_name=model_name)
             try:
                 tokenizer = tokenizer_cls.from_pretrained(
                     model_name,
@@ -255,7 +270,7 @@ class NeuralSparseEncoder(SparseEncoder):
             torch = _import_torch(model_name)
             masked_lm_cls = _import_transformers("AutoModelForMaskedLM", model_name)
             token = self._settings.HF_TOKEN.get_secret_value() or None
-            revision = str(self._settings.SPARSE_REVISION).strip() or None
+            revision = self._env_revision
             try:
                 model = self._from_pretrained(
                     masked_lm_cls, model_name, torch, token, revision
@@ -328,8 +343,9 @@ class NeuralSparseEncoder(SparseEncoder):
                     model_name=model_name,
                 ) from exc
             token = self._settings.HF_TOKEN.get_secret_value() or None
-            # M-01: idf.json пинится тем же revision, что и веса.
-            revision = str(self._settings.SPARSE_REVISION).strip() or None
+            # M-01: idf.json пинится тем же revision, что и веса (проверен в
+            # конструкторе; warning уже отдан при загрузке токенайзера).
+            revision = self._env_revision
             try:
                 path = hf_hub_download(
                     model_name, "idf.json", token=token, revision=revision

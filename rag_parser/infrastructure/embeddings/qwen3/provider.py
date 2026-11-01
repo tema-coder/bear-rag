@@ -26,6 +26,10 @@ from typing import Any, List, Optional, Sequence
 from rag_parser.core.config import Settings, settings as default_settings
 from rag_parser.core.errors import ConfigurationError, ModelUnavailableError
 from rag_parser.core.ports import EmbeddingProvider, ModelInfo
+from rag_parser.infrastructure.hf_revision import (
+    resolve_hf_revision,
+    warn_mutable_ref,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -89,9 +93,16 @@ class Qwen3EmbeddingProvider(EmbeddingProvider):
         self._dimension: Optional[int] = None
         # M-01: ENV-revision виден в info() ещё до загрузки весов; после
         # загрузки без ENV подставляется фактический commit hash из config.
-        self._revision: Optional[str] = (
-            str(self._settings.EMBEDDING_REVISION).strip() or None
+        # I2-T7b: при HF_REQUIRE_PINNED_REVISION=1 пустой ENV — отказ старта
+        # здесь, до любого обращения к HF Hub (единая точка проверки).
+        self._env_revision: Optional[str] = resolve_hf_revision(
+            self._settings,
+            self._settings.EMBEDDING_REVISION,
+            "EMBEDDING_REVISION",
+            role=_DENSE_ROLE,
+            model_name=self.model_name,
         )
+        self._revision: Optional[str] = self._env_revision
         # Явно несовместимая пара device/dtype ловится на старте, до загрузки
         # весов: иначе ошибка всплыла бы только на первом запросе.
         if (
@@ -186,7 +197,11 @@ class Qwen3EmbeddingProvider(EmbeddingProvider):
             torch_dtype = getattr(torch, dtype_name)
             token = self._settings.HF_TOKEN.get_secret_value() or None
             # M-01 / bandit B615: revision обязателен (None = ветка по умолчанию).
-            revision = str(self._settings.EMBEDDING_REVISION).strip() or None
+            # Значение проверено в конструкторе (I2-T7b); здесь только warning
+            # на загрузку — один на экземпляр, не на батч.
+            revision = self._env_revision
+            if revision is None:
+                warn_mutable_ref("EMBEDDING_REVISION", model_name=model_name)
 
             try:
                 tokenizer = AutoTokenizer.from_pretrained(
