@@ -216,21 +216,40 @@ class TestRecursiveChunker:
             RecursiveChunker(**kwargs)
 
 
-def _hub_reachable() -> bool:
-    import socket
+_DENSE_MODEL = "Qwen/Qwen3-Embedding-0.6B"
+_WEIGHT_FILES = (
+    "model.safetensors",
+    "pytorch_model.bin",
+    "model.safetensors.index.json",
+)
 
+
+def _dense_weights_cached() -> bool:
+    """Есть ли веса общего dense-провайдера в локальном HF-кэше (без сети).
+
+    Semantic-smoke работает на том же провайдере, что индексация (REQ-26),
+    поэтому без весов проверять нечего. Проверка идёт по индексу кэша
+    (``try_to_load_from_cache``): скачивания нет, поэтому offline-прогон
+    ``-m "not integration"`` не висит на таймаутах Hugging Face.
+    """
     try:
-        socket.create_connection(("huggingface.co", 443), timeout=5).close()
-        return True
-    except OSError:
+        from huggingface_hub import try_to_load_from_cache
+    except ImportError:  # pragma: no cover - huggingface_hub ставится с transformers
         return False
+    if not isinstance(try_to_load_from_cache(_DENSE_MODEL, "config.json"), str):
+        return False
+    return any(
+        isinstance(try_to_load_from_cache(_DENSE_MODEL, filename), str)
+        for filename in _WEIGHT_FILES
+    )
 
 
 class TestSemanticChunkerRAG:
     @pytest.mark.slow
     def test_smoke_small_text(self):
-        if not _hub_reachable():
-            pytest.skip("no network: embedding model cannot be downloaded")
+        if not _dense_weights_cached():
+            pytest.skip("model weights are not available: dense (offline)")
+
         try:
             chunks = SemanticChunkerRAG(chunk_size=200, threshold=0.5).chunk(
                 "First sentence about cats. Second sentence about cats. "

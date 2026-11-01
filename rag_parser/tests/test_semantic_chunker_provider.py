@@ -9,7 +9,10 @@
 * алгоритм chonkie не изменился (те же параметры, чанки непустые);
 * legacy API (``model=``, legacy-настройка) удалён;
 * импорт модуля не тянет ``torch``/``transformers``/``chonkie``;
-* ошибки провайдера пробрасываются без подмены на stub.
+* ошибки провайдера пробрасываются без подмены на stub;
+* ``HybridRagChunker(semantic)`` делегирует в общий провайдер и сохраняет
+  ``encoder``/``model`` из ``info()``;
+* ``reset_provider_cache()`` не ломает уже созданный чанкер (он держит ссылку).
 
 Сеть и веса не нужны: используется детерминированный fake-провайдер.
 """
@@ -335,11 +338,74 @@ def test_import_does_not_pull_heavy_dependencies():
 # --------------------------------------------------------------------------- #
 
 
-def test_provider_errors_are_not_swallowed():
-    chunker = SemanticChunkerRAG(provider=_BrokenProvider())
+def test_provider_errors_are_not_swallowed(monkeypatch):
+    factory = _factory_module()
+
+    def _fail():
+        raise AssertionError("fallback to the shared factory is forbidden")
+
+    monkeypatch.setattr(factory, "build_embedding_provider", _fail)
+    provider = _BrokenProvider()
+    chunker = SemanticChunkerRAG(provider=provider)
 
     with pytest.raises(ModelUnavailableError):
         chunker.chunk(TEXT)
+
+    # Stub/второй провайдер не подставляется: чанкер держит тот же инстанс.
+    assert chunker._provider is provider
+
+
+# --------------------------------------------------------------------------- #
+# 8. Гибридный чанкер делегирует в тот же провайдер
+# --------------------------------------------------------------------------- #
+
+
+def test_hybrid_semantic_chunks_keep_provider_metadata(monkeypatch):
+    from rag_parser.chunkers.hybrid import HybridRagChunker
+
+    factory = _factory_module()
+    provider = _FakeProvider()
+    monkeypatch.setattr(factory, "build_embedding_provider", lambda: provider)
+
+    chunks = HybridRagChunker(text_strategy="semantic", chunk_size=200).chunk(TEXT)
+
+    text_chunks = [
+        chunk for chunk in chunks if chunk.metadata.get("chunk_type") == "text"
+    ]
+    assert text_chunks, "semantic-стратегия должна дать текстовые чанки"
+    for chunk in text_chunks:
+        assert chunk.metadata["encoder"] == provider.info().provider
+        assert chunk.metadata["model"] == provider.info().model_name
+    assert provider.batch_calls, "гибрид обязан звать embed_batch общего провайдера"
+
+
+# --------------------------------------------------------------------------- #
+# 9. reset_provider_cache не ломает уже созданный чанкер
+# --------------------------------------------------------------------------- #
+
+
+def test_reset_provider_cache_does_not_break_existing_chunker(
+    monkeypatch, clean_provider_cache
+):
+    factory = clean_provider_cache
+    monkeypatch.setattr(factory, "_create_provider", lambda name: _FakeProvider())
+
+    chunker = SemanticChunkerRAG(chunk_size=200)
+    provider_before = chunker._get_provider()
+    chunks_before = chunker.chunk(TEXT)
+    assert chunks_before
+
+    factory.reset_provider_cache()
+    provider_after_reset = factory.build_embedding_provider()
+
+    # Новый провайдер — для новых чанкеров; старый жив, пока на него есть ссылка.
+    assert provider_after_reset is not provider_before
+    assert chunker._get_provider() is provider_before
+    chunks_after = chunker.chunk(TEXT)
+    assert [chunk.text for chunk in chunks_after] == [
+        chunk.text for chunk in chunks_before
+    ]
+
 
 
 # --------------------------------------------------------------------------- #
