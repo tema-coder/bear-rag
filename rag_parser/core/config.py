@@ -177,6 +177,10 @@ class Settings(BaseSettings):
 
     # --- Qdrant / векторное хранилище (A.6) -------------------------------
     QDRANT_MODE: str = "server"  # server | local (local — offline-тесты)
+    # I3-T2: путь файлового local-режима. Пусто → ``QdrantClient(":memory:")``
+    # (процесс-локально, без диска); непусто → персистентный local для ручных
+    # прогонов. Игнорируется при QDRANT_MODE=server.
+    QDRANT_LOCAL_PATH: str = ""
     QDRANT_URL: str = "http://localhost:6333"
     # Секрет: не попадает в repr/логи; читать через get_secret_value().
     QDRANT_API_KEY: SecretStr = SecretStr("")

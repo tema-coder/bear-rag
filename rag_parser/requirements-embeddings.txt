@@ -25,3 +25,7 @@ sentence-transformers>=6,<7
 tiktoken==0.7.0
 chonkie>=1.7,<2
 numpy<3
+# I3-T2: клиент Qdrant (векторное хранилище). Пин точный: `query_points` —
+# единственный вход с 1.16 (search/NamedVector удалены), верхняя граница
+# в constraints.txt (<1.21, RESEARCH 02 §A.3/A.9).
+qdrant-client==1.20.0
