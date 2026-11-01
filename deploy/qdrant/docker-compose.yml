@@ -1,0 +1,45 @@
+# =============================================================================
+# Qdrant для локального стенда векторного контура (REQ-18, RISK-7).
+#
+# Запуск:  deploy/scripts/qdrant.sh up      (или `docker compose -f ... up -d`)
+# Статус:  deploy/scripts/qdrant.sh status  (health-check без docker)
+#
+# Образ закреплён ТЕГОМ И DIGEST: тег сам по себе мутабелен, digest фиксирует
+# содержимое слоя (supply-chain). Версия v1.20.0 совпадает с версией
+# qdrant-client, которую ждёт I3-T2.
+#
+# Минимальная версия сервера — v1.10 (RESEARCH 02 §A.1): только с неё
+# поддерживается `modifier: idf` для sparse-векторов. Более старый сервер
+# отклонит создание коллекции с IDF.
+#
+# Коллекцию compose НЕ создаёт: named-векторы `dense`/`sparse`, payload-индексы
+# и `modifier` настраивает клиент (I3-T2) из
+# rag_parser/infrastructure/vector_store/schema.py. До создания коллекции
+# health-check вернёт collection_not_found (exit 3) — это ожидаемая диагностика,
+# а не поломка compose.
+#
+# Container-level `healthcheck` намеренно ОТСУТСТВУЕТ: slim-образ может не
+# содержать curl/wget/bash, и тогда Docker пометил бы живой сервер как
+# `unhealthy` — ложный сигнал хуже его отсутствия. Проверка выполняется с
+# хоста по HTTP (stdlib), см. rag_parser/scripts/qdrant_healthcheck.py:
+#   /healthz  +  наличие `dense`/`sparse` в схеме коллекции.
+# =============================================================================
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.20.0@sha256:9bfc89f9914fc14876a88c05270685921a55b8877b254a98bcc1cc2f0a424cd2
+    restart: unless-stopped
+    ports:
+      # 6333 — REST/HTTP (health-check, коллекции), 6334 — gRPC (клиент).
+      - "6333:6333"
+      - "6334:6334"
+    environment:
+      # Пустой ключ = локальный режим без аутентификации. Значение приходит из
+      # ENV/`.env` и нигде не печатается; в git секрет не попадает.
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}
+      QDRANT__LOG_LEVEL: INFO
+    volumes:
+      # Named volume: коллекции переживают `down` и пересоздание контейнера.
+      - qdrant_storage:/qdrant/storage
+
+volumes:
+  qdrant_storage:
