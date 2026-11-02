@@ -41,9 +41,12 @@ from eval.datasets.labels import (
 )
 from eval.datasets.validate import (
     JACCARD_THRESHOLD,
+    PROFILE_SCHEMA_VERSION,
     TARGET_PER_DOCUMENT,
     TRIVIAL_SHARE_THRESHOLD,
+    DocumentProfile,
     ValidationReport,
+    load_profile,
     validate_labels,
     write_validation_outputs,
 )
@@ -496,9 +499,15 @@ def _validate(
     *,
     strict: bool = True,
     write: bool = False,
+    profile=None,
 ) -> tuple[ValidationReport, Path]:
     report = validate_labels(
-        labels, manifest, out / "extracted", out / "chunks", strict=strict
+        labels,
+        manifest,
+        out / "extracted",
+        out / "chunks",
+        strict=strict,
+        profile=profile,
     )
     target = out / "validation"
     if write:
@@ -1398,3 +1407,433 @@ def test_uuid_document_ids_are_supported(tmp_path: Path) -> None:
     assert report.rejected == ()
     assert report.rows == 5
     assert report.strict_ok is True
+
+
+# ---------------------------------------------------------------------------
+# E2-T4d: явный профиль документа (profile_override)
+# ---------------------------------------------------------------------------
+
+
+def _profile_document(
+    document_id: str,
+    targets: dict[str, int],
+    reason_code: str = "no_cross_section_answer",
+) -> dict:
+    """Запись профиля в формате ``labels_profile.json``."""
+    return {
+        "document_id": document_id,
+        "targets": targets,
+        "reason_code": reason_code,
+    }
+
+
+def _write_profile(
+    path: Path,
+    documents: list[dict],
+    *,
+    schema_version: int = PROFILE_SCHEMA_VERSION,
+) -> None:
+    _write_json(
+        path,
+        {"schema_version": schema_version, "documents": documents},
+    )
+
+
+#: doc-a под профилем 4 text / 1 table / 0 multi_section: ``q-a5`` — ``text``.
+PROFILE_DOC_A = DocumentProfile(
+    DOC_A,
+    {"text": 4, "table": 1, "multi_section": 0},
+    "no_cross_section_answer",
+)
+
+
+def _doc_a_profile_labels() -> tuple[Label, ...]:
+    """doc-a: 4 text + 1 table, ``multi_section`` нет — цель профиля 4/1/0."""
+    return tuple(
+        replace(label, question_type="text")
+        if label.question_id == "q-a5"
+        else label
+        for label in _valid_labels()
+    )
+
+
+def test_profile_override_shifts_multi_section_deficit_to_text(
+    tmp_path: Path,
+) -> None:
+    out, manifest, _ = _build_dataset(tmp_path)
+    report, _ = _validate(
+        _doc_a_profile_labels(),
+        out,
+        manifest,
+        profile={DOC_A: PROFILE_DOC_A},
+    )
+
+    assert report.rows == 10
+    assert report.rejected == ()
+    assert report.strict_ok is True
+    assert report.distribution_ok is True
+    assert (
+        "profile_override: doc-a: no_cross_section_answer "
+        "(text=4, table=1, multi_section=0)" in report.degraded_reasons
+    )
+    doc_a_types = [
+        label.question_type
+        for label in report.accepted
+        if label.document_id == DOC_A
+    ]
+    assert doc_a_types.count("text") == 4
+    assert doc_a_types.count("table") == 1
+    assert doc_a_types.count("multi_section") == 0
+    # Профиль вытесняет обычные подстановки этого документа.
+    assert not any(
+        reason.startswith(("type_substitution:", "type_deficit:"))
+        and DOC_A in reason
+        for reason in report.degraded_reasons
+    )
+
+
+def test_profile_override_replaces_automatic_substitutions(
+    tmp_path: Path,
+) -> None:
+    """doc-b (5 text) получает профиль: подстановки заменяются одной записью."""
+    out, manifest, _ = _build_dataset(tmp_path)
+    profile = {
+        DOC_B: DocumentProfile(
+            DOC_B,
+            {"text": 5, "table": 0, "multi_section": 0},
+            "no_cross_section_answer",
+        )
+    }
+    report, _ = _validate(_valid_labels(), out, manifest, profile=profile)
+
+    assert report.rows == 10
+    assert report.strict_ok is True
+    assert report.distribution_ok is True
+    overrides = [
+        reason
+        for reason in report.degraded_reasons
+        if reason.startswith("profile_override:")
+    ]
+    assert overrides == [
+        "profile_override: doc-b: no_cross_section_answer "
+        "(text=5, table=0, multi_section=0)"
+    ]
+    assert not any(
+        reason.startswith("type_substitution:") and DOC_B in reason
+        for reason in report.degraded_reasons
+    )
+
+
+def test_document_without_profile_entry_keeps_previous_verdicts(
+    tmp_path: Path,
+) -> None:
+    """Регресс: профиль одного документа не меняет вердикты остальных."""
+    out, manifest, labels = _build_dataset(tmp_path)
+    baseline, _ = _validate(labels, out, manifest)
+    profiled, _ = _validate(
+        labels,
+        out,
+        manifest,
+        profile={
+            DOC_B: DocumentProfile(
+                DOC_B,
+                {"text": 5, "table": 0, "multi_section": 0},
+                "no_cross_section_answer",
+            )
+        },
+    )
+
+    assert profiled.rows == baseline.rows == 10
+    assert profiled.rejected == baseline.rejected == ()
+    assert [
+        label for label in profiled.accepted if label.document_id == DOC_A
+    ] == [label for label in baseline.accepted if label.document_id == DOC_A]
+
+
+def test_table_only_document_wins_over_explicit_profile(tmp_path: Path) -> None:
+    """Приоритет B-E8: ``table_only_document`` > ``profile_override``."""
+    out, manifest = _build_table_only_dataset(tmp_path)
+    report, _ = _validate(
+        _table_only_labels(),
+        out,
+        manifest,
+        profile={
+            DOC_T: DocumentProfile(
+                DOC_T, {"text": 5}, "no_cross_section_answer"
+            )
+        },
+    )
+
+    assert report.rows == 5
+    assert report.rejected == ()
+    assert report.strict_ok is True
+    assert f"table_only_document: {DOC_T}" in report.degraded_reasons
+    assert not any(
+        reason.startswith("profile_override:")
+        for reason in report.degraded_reasons
+    )
+
+
+def test_load_profile_missing_targets_are_normalized_to_zero(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "labels_profile.json"
+    _write_profile(path, [_profile_document(DOC_A, {"text": 5})])
+
+    profiles = load_profile(path, document_ids={DOC_A, DOC_B})
+    profile = profiles[DOC_A]
+
+    assert set(profiles) == {DOC_A}
+    assert dict(profile.targets) == {
+        "text": 5,
+        "table": 0,
+        "multi_section": 0,
+    }
+    assert profile.reason_code == "no_cross_section_answer"
+    with pytest.raises(TypeError):
+        profiles[DOC_B] = profile  # type: ignore[index]
+    with pytest.raises(TypeError):
+        profile.targets["text"] = 0  # type: ignore[index]
+    with pytest.raises(AttributeError):
+        profile.reason_code = "other"  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    ("documents", "schema_version", "fragment"),
+    [
+        ([], 2, "schema_version must be 1"),
+        (
+            [_profile_document("doc-zzz", {"text": 5})],
+            PROFILE_SCHEMA_VERSION,
+            "is not in the manifest",
+        ),
+        (
+            [
+                _profile_document(
+                    DOC_A,
+                    {"text": 4, "table": 1, "multi_section": 0, "list": 1},
+                )
+            ],
+            PROFILE_SCHEMA_VERSION,
+            "unknown question types: list",
+        ),
+        (
+            [_profile_document(DOC_A, {"text": 3, "table": 1, "multi_section": 0})],
+            PROFILE_SCHEMA_VERSION,
+            "sum to 4, expected 5",
+        ),
+        (
+            [_profile_document(DOC_A, {"text": 6, "table": -1, "multi_section": 0})],
+            PROFILE_SCHEMA_VERSION,
+            "must be non-negative",
+        ),
+        (
+            [_profile_document(DOC_A, {"text": 5}, reason_code="")],
+            PROFILE_SCHEMA_VERSION,
+            "empty 'reason_code'",
+        ),
+        (
+            [_profile_document(DOC_A, {"text": 5}, reason_code="Bad Code")],
+            PROFILE_SCHEMA_VERSION,
+            "reason_code must match",
+        ),
+        (
+            [
+                _profile_document(DOC_A, {"text": 5}),
+                _profile_document(DOC_A, {"text": 5}),
+            ],
+            PROFILE_SCHEMA_VERSION,
+            "duplicate document_id",
+        ),
+    ],
+)
+def test_load_profile_rejects_invalid_files(
+    tmp_path: Path,
+    documents: list[dict],
+    schema_version: int,
+    fragment: str,
+) -> None:
+    path = tmp_path / "labels_profile.json"
+    _write_profile(path, documents, schema_version=schema_version)
+
+    with pytest.raises(ValueError) as excinfo:
+        load_profile(path, document_ids={DOC_A, DOC_B})
+
+    assert fragment in str(excinfo.value)
+
+
+def test_load_profile_rejects_malformed_documents_list(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "labels_profile.json"
+    _write_json(path, [])
+    with pytest.raises(ValueError, match="must be a JSON object"):
+        load_profile(path)
+
+    _write_json(path, {"schema_version": PROFILE_SCHEMA_VERSION})
+    with pytest.raises(ValueError, match="documents list"):
+        load_profile(path)
+
+    _write_profile(path, ["not-an-object"])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="must be an object"):
+        load_profile(path)
+
+    _write_json(
+        path,
+        {
+            "schema_version": PROFILE_SCHEMA_VERSION,
+            "documents": [{"targets": {"text": 5}, "reason_code": "code"}],
+        },
+    )
+    with pytest.raises(ValueError, match="missing 'document_id'"):
+        load_profile(path)
+
+    _write_json(
+        path,
+        {
+            "schema_version": PROFILE_SCHEMA_VERSION,
+            "documents": [
+                {"document_id": DOC_A, "targets": 5, "reason_code": "code"}
+            ],
+        },
+    )
+    with pytest.raises(ValueError, match="missing 'targets'"):
+        load_profile(path)
+
+    _write_json(
+        path,
+        {
+            "schema_version": PROFILE_SCHEMA_VERSION,
+            "documents": [
+                {
+                    "document_id": DOC_A,
+                    "targets": {"text": "5"},
+                    "reason_code": "code",
+                }
+            ],
+        },
+    )
+    with pytest.raises(ValueError, match="must be int"):
+        load_profile(path)
+
+
+def test_document_profile_rejects_empty_id_and_non_mapping_targets() -> None:
+    with pytest.raises(ValueError, match="non-empty string"):
+        DocumentProfile("  ", {"text": 5}, "no_cross_section_answer")
+    with pytest.raises(ValueError, match="must be a mapping"):
+        DocumentProfile(DOC_A, 5, "no_cross_section_answer")  # type: ignore[arg-type]
+
+
+def test_validate_labels_rejects_profile_inconsistencies(
+    tmp_path: Path,
+) -> None:
+    out, manifest, labels = _build_dataset(tmp_path)
+    extracted = out / "extracted"
+    chunks = out / "chunks"
+
+    with pytest.raises(TypeError, match="profile must be a mapping"):
+        validate_labels(
+            labels, manifest, extracted, chunks, profile=[]  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(TypeError, match="DocumentProfile"):
+        validate_labels(
+            labels,
+            manifest,
+            extracted,
+            chunks,
+            profile={DOC_A: {"text": 5}},  # type: ignore[dict-item]
+        )
+
+    with pytest.raises(ValueError, match="not in the manifest"):
+        validate_labels(
+            labels,
+            manifest,
+            extracted,
+            chunks,
+            profile={
+                "doc-zzz": DocumentProfile(
+                    "doc-zzz", {"text": 5}, "no_cross_section_answer"
+                )
+            },
+        )
+
+    with pytest.raises(ValueError, match="does not match"):
+        validate_labels(
+            labels,
+            manifest,
+            extracted,
+            chunks,
+            profile={
+                DOC_A: DocumentProfile(
+                    DOC_B, {"text": 5}, "no_cross_section_answer"
+                )
+            },
+        )
+
+    with pytest.raises(ValueError, match="expected 3"):
+        validate_labels(
+            labels,
+            manifest,
+            extracted,
+            chunks,
+            target_per_document=3,
+            profile={DOC_A: PROFILE_DOC_A},
+        )
+
+
+def test_cli_profile_flag_applies_override(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out, manifest, _ = _build_dataset(tmp_path)
+    _write_json(out / "manifest.json", manifest)
+    write_labels(out / LABELS_FILE, _doc_a_profile_labels())
+    profile_path = out / "labels_profile.json"
+    _write_profile(
+        profile_path,
+        [_profile_document(DOC_A, {"text": 4, "table": 1, "multi_section": 0})],
+    )
+
+    code = _cli_validate(
+        out / LABELS_FILE,
+        out / "manifest.json",
+        out,
+        "--profile",
+        str(profile_path),
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "accepted=10" in captured.out
+    assert "strict_ok=True" in captured.out
+    assert len(read_jsonl(out / "cli-out" / LABELS_FILE)) == 10
+
+
+def test_cli_invalid_profile_returns_exit_code_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out, manifest, _ = _build_dataset(tmp_path)
+    _write_json(out / "manifest.json", manifest)
+    write_labels(out / LABELS_FILE, _valid_labels())
+    profile_path = out / "labels_profile.json"
+    _write_profile(
+        profile_path,
+        [
+            _profile_document(
+                DOC_A, {"text": 4, "table": 1, "multi_section": 1}
+            )
+        ],
+    )
+
+    code = _cli_validate(
+        out / LABELS_FILE,
+        out / "manifest.json",
+        out,
+        "--profile",
+        str(profile_path),
+    )
+
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "profile targets for 'doc-a' sum to 6, expected 5" in captured.err
+    assert "Traceback" not in captured.err

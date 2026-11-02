@@ -18,7 +18,8 @@
         --manifest eval/datasets/local/manifest.json \\
         --extracted eval/datasets/local/extracted \\
         --chunks eval/datasets/local/chunks \\
-        --out eval/datasets/local [--permissive] [--audit labels_audit.jsonl]
+        --out eval/datasets/local [--permissive] [--audit labels_audit.jsonl] \\
+        [--profile labels_profile.json]
     python -m eval.cli sample-audit --labels eval/datasets/local/labels.jsonl \\
         --out eval/datasets/local/labels_audit.jsonl --seed 42
 """
@@ -27,8 +28,8 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Sequence
 
 __all__ = ["main"]
 
@@ -202,6 +203,13 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="labels_audit.jsonl для audit_agreement и флага labels_unreliable",
     )
+    validate_labels.add_argument(
+        "--profile",
+        type=Path,
+        default=None,
+        help="labels_profile.json с явными профилями распределения типов "
+        "(default: без профиля)",
+    )
 
     sample_audit = subparsers.add_parser(
         "sample-audit",
@@ -363,16 +371,23 @@ def _run_validate_labels(
     *,
     permissive: bool,
     audit: Path | None,
+    profile: Path | None = None,
 ) -> int:
     """Валидирует эталоны и пишет ``labels.jsonl``/``labels_rejected.jsonl``.
 
     Пустой/нечитаемый файл эталонов — понятное сообщение и код 2 без
     traceback (REQ-5). Strict-режим требует ровно 5 × ok-документов; в
-    permissive недобор только фиксируется в отчёте.
+    permissive недобор только фиксируется в отчёте. ``--profile`` добавляет
+    явные профили распределения типов (файл аудируемый, см.
+    :func:`eval.datasets.validate.load_profile`).
     """
     from eval.datasets.audit import audit_agreement, audited_count, load_audit
     from eval.datasets.labels import LABELS_FILE
-    from eval.datasets.validate import validate_labels, write_validation_outputs
+    from eval.datasets.validate import (
+        load_profile,
+        validate_labels,
+        write_validation_outputs,
+    )
     from eval.io.jsonl import read_json, read_jsonl
 
     target = Path(out) if out is not None else _default_datasets_dir()
@@ -405,12 +420,28 @@ def _run_validate_labels(
         return EXIT_FAILURE
 
     manifest = read_json(manifest_target)
+    profile_map = None
+    if profile is not None:
+        manifest_documents = manifest.get("documents")
+        document_ids = (
+            [
+                record["document_id"]
+                for record in manifest_documents
+                if isinstance(record, Mapping)
+                and isinstance(record.get("document_id"), str)
+            ]
+            if isinstance(manifest_documents, Sequence)
+            and not isinstance(manifest_documents, str)
+            else None
+        )
+        profile_map = load_profile(profile, document_ids=document_ids)
     report = validate_labels(
         rows,
         manifest,
         extracted_dir,
         chunks_dir,
         strict=not permissive,
+        profile=profile_map,
     )
 
     if audit is not None:
@@ -521,6 +552,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.out,
                 permissive=args.permissive,
                 audit=args.audit,
+                profile=args.profile,
             )
         if args.command == "sample-audit":
             return _run_sample_audit(

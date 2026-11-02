@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "documents": [
+    {
+      "document_id": "006ac3cc-f9b7-5385-945a-67391ee0fe5e",
+      "targets": {"text": 4, "table": 1, "multi_section": 0},
+      "reason_code": "no_cross_section_answer"
+    },
+    {
+      "document_id": "fdb911d1-5683-5591-99c9-891ff0bd7e40",
+      "targets": {"text": 5, "table": 0, "multi_section": 0},
+      "reason_code": "no_cross_section_answer"
+    }
+  ]
+}

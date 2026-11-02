@@ -44,6 +44,18 @@ E2-T2/E2-T3: ``extracted/<document_id>.meta.json`` и
 ``degraded_reasons`` пишется ``table_only_document: <document_id>`` вместо
 ``type_substitution``/``type_deficit`` этого документа.
 
+Явный профиль документа (:class:`DocumentProfile`, файл
+``labels_profile.json``) применяется **после** автоматических подстановок и
+**заменяет** эффективные цели документа; в ``degraded_reasons`` пишется
+``profile_override: <document_id>: <reason_code> (text=4, table=1, multi_section=0)``
+вместо ``type_substitution`` этого документа. Приоритет профилей:
+``table_only_document`` > ``profile_override`` > автоматические подстановки.
+Документ без записи в профиле валидируется по прежним правилам. Профиль
+читается из JSON (:func:`load_profile`) и валидируется строго: версия схемы,
+известный ``document_id``, ключи ``targets`` из :data:`QUESTION_TYPES`,
+неотрицательные значения, сумма ``TARGET_PER_DOCUMENT``, непустой
+``reason_code`` (``[a-z0-9_]+``), отсутствие дублей.
+
 ``strict=True`` (по умолчанию) требует ровно
 ``TARGET_PER_DOCUMENT × ok_documents`` принятых строк, отсутствия отказов и
 совпадения распределения; нарушение — :attr:`ValidationReport.strict_ok`
@@ -56,7 +68,8 @@ E2-T2/E2-T3: ``extracted/<document_id>.meta.json`` и
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+import re
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -79,12 +92,15 @@ from eval.text.normalize import contains_normalized, normalize
 
 __all__ = [
     "JACCARD_THRESHOLD",
+    "PROFILE_SCHEMA_VERSION",
     "REASONS",
     "TARGET_PER_DOCUMENT",
     "TARGET_TYPE_DISTRIBUTION",
     "TRIVIAL_SHARE_THRESHOLD",
+    "DocumentProfile",
     "RejectedLabel",
     "ValidationReport",
+    "load_profile",
     "validate_labels",
     "write_validation_outputs",
 ]
@@ -96,6 +112,12 @@ TARGET_PER_DOCUMENT: Final[int] = 5
 TARGET_TYPE_DISTRIBUTION: Final[Mapping[str, int]] = MappingProxyType(
     {"text": 3, "table": 1, "multi_section": 1}
 )
+
+#: Версия схемы файла явного профиля документов (``labels_profile.json``).
+PROFILE_SCHEMA_VERSION: Final[int] = 1
+
+#: Машиночитаемый ``reason_code`` профиля: только нижний регистр/цифры/``_``.
+_REASON_CODE_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9_]+$")
 
 #: Сходство вопросов (Jaccard по нормализованным токенам) должно быть ниже (REQ-5).
 JACCARD_THRESHOLD: Final[float] = 0.9
@@ -125,6 +147,80 @@ _CHUNKER_ORDER: Final[tuple[str, ...]] = ("recursive", "token")
 
 #: Родительская единица «документ целиком» у маппера: ``doc_<document_id>``.
 _DOC_PARENT_PREFIX: Final[str] = "doc_"
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentProfile:
+    """Явный профиль распределения типов одного документа (B-E8-аналог).
+
+    Задаётся только данными (``labels_profile.json``), не кодом: ``document_id``
+    приходит из файла, поэтому профиль аудируем и не хардкодит корпус.
+    ``targets`` нормализуется к полному набору :data:`QUESTION_TYPES`
+    (отсутствующие ключи — ``0``); сумма обязана быть
+    :data:`TARGET_PER_DOCUMENT`. ``reason_code`` — машиночитаемая причина
+    (``no_cross_section_answer``): попадает в ``degraded_reasons``.
+
+    Raises:
+        ValueError: пустой ``document_id``, неизвестный тип вопроса,
+            отрицательное значение, неверная сумма или пустой/невалидный
+            ``reason_code``.
+    """
+
+    document_id: str
+    targets: Mapping[str, int]
+    reason_code: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.document_id, str) or not self.document_id.strip():
+            raise ValueError("profile document_id must be a non-empty string")
+        if not isinstance(self.targets, Mapping):
+            raise ValueError("profile targets must be a mapping")
+        unknown = sorted(
+            key for key in self.targets if key not in QUESTION_TYPES
+        )
+        if unknown:
+            raise ValueError(
+                "profile targets contain unknown question types: "
+                + ", ".join(unknown)
+            )
+        normalized: dict[str, int] = {}
+        for question_type in QUESTION_TYPES:
+            value = self.targets.get(question_type, 0)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(
+                    f"profile target {question_type!r} must be int"
+                )
+            if value < 0:
+                raise ValueError(
+                    f"profile target {question_type!r} must be non-negative"
+                )
+            normalized[question_type] = value
+        total = sum(normalized.values())
+        if total != TARGET_PER_DOCUMENT:
+            raise ValueError(
+                f"profile targets for {self.document_id!r} sum to {total}, "
+                f"expected {TARGET_PER_DOCUMENT}"
+            )
+        if not isinstance(self.reason_code, str) or not _REASON_CODE_RE.fullmatch(
+            self.reason_code
+        ):
+            raise ValueError(
+                "profile reason_code must match [a-z0-9_]+ "
+                f"(got {self.reason_code!r})"
+            )
+        object.__setattr__(self, "document_id", self.document_id.strip())
+        object.__setattr__(self, "targets", MappingProxyType(normalized))
+
+    def as_degraded_reason(self) -> str:
+        """Строка ``degraded_reasons``: ``profile_override: id: code (...)``."""
+        distribution = ", ".join(
+            f"{question_type}={self.targets[question_type]}"
+            for question_type in QUESTION_TYPES
+        )
+        return (
+            f"profile_override: {self.document_id}: {self.reason_code} "
+            f"({distribution})"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,6 +533,87 @@ def _manifest_documents(manifest: object) -> dict[str, Mapping[str, Any]]:
     return result
 
 
+def load_profile(
+    path: Path,
+    *,
+    document_ids: Collection[str] | None = None,
+) -> Mapping[str, DocumentProfile]:
+    """Читает и строго валидирует ``labels_profile.json`` (явные профили).
+
+    Формат::
+
+        {"schema_version": 1,
+         "documents": [
+           {"document_id": "…", "targets": {"text": 4, "table": 1,
+                                            "multi_section": 0},
+            "reason_code": "no_cross_section_answer"}
+         ]}
+
+    Args:
+        path: JSON-файл профиля.
+        document_ids: известные ``document_id`` (обычно из манифеста); если
+            передан, незнакомый идентификатор — ошибка. ``None`` — структурная
+            проверка без сверки с корпусом (сверку выполняет
+            :func:`validate_labels`).
+
+    Returns:
+        Неизменяемое отображение ``document_id → DocumentProfile``.
+
+    Raises:
+        EvalDataError: файл отсутствует/не читается/не JSON.
+        ValueError: нарушена схема профиля (версия, дубль или неизвестный
+            ``document_id``, неизвестный тип вопроса, отрицательное значение,
+            неверная сумма, пустой/невалидный ``reason_code``).
+    """
+    payload = read_json(Path(path))
+    if not isinstance(payload, Mapping):
+        raise ValueError("profile must be a JSON object")
+    schema_version = payload.get("schema_version")
+    if schema_version != PROFILE_SCHEMA_VERSION:
+        raise ValueError(
+            "profile schema_version must be "
+            f"{PROFILE_SCHEMA_VERSION} (got {schema_version!r})"
+        )
+    records = payload.get("documents")
+    if isinstance(records, str) or not isinstance(records, Sequence):
+        raise ValueError("profile must contain a documents list")
+    known = None if document_ids is None else set(document_ids)
+    profiles: dict[str, DocumentProfile] = {}
+    for position, record in enumerate(records, start=1):
+        if not isinstance(record, Mapping):
+            raise ValueError(f"profile document #{position} must be an object")
+        document_id = record.get("document_id")
+        if not isinstance(document_id, str) or not document_id.strip():
+            raise ValueError(
+                f"profile document #{position} is missing 'document_id'"
+            )
+        document_id = document_id.strip()
+        if document_id in profiles:
+            raise ValueError(f"duplicate document_id in profile: {document_id}")
+        if known is not None and document_id not in known:
+            raise ValueError(
+                f"profile document_id {document_id!r} is not in the manifest"
+            )
+        targets = record.get("targets")
+        if not isinstance(targets, Mapping):
+            raise ValueError(
+                f"profile document {document_id!r} is missing 'targets'"
+            )
+        reason_code = record.get("reason_code")
+        if not isinstance(reason_code, str) or not reason_code.strip():
+            raise ValueError(
+                f"profile document {document_id!r} has empty 'reason_code'"
+            )
+        # Остальные инварианты (типы ключей/значений, сумма, формат кода)
+        # проверяет конструктор DocumentProfile — единая точка правды.
+        profiles[document_id] = DocumentProfile(
+            document_id=document_id,
+            targets=targets,
+            reason_code=reason_code.strip(),
+        )
+    return MappingProxyType(profiles)
+
+
 def _normalized_tokens(text: str) -> frozenset[str]:
     """Уникальные нормализованные whitespace-токены (как в ``eval.text``)."""
     return frozenset(normalize(text).split())
@@ -479,6 +656,7 @@ def validate_labels(
     *,
     strict: bool = True,
     target_per_document: int = TARGET_PER_DOCUMENT,
+    profile: Mapping[str, DocumentProfile] | None = None,
 ) -> ValidationReport:
     """Проверяет эталоны против манифеста, выгрузки и чанков (REQ-4/REQ-5).
 
@@ -497,6 +675,11 @@ def validate_labels(
     ``target_per_document`` вопросов ``table`` без ``text``/``multi_section``;
     обычные подстановки для него не применяются.
 
+    Явный ``profile`` (:class:`DocumentProfile`) применяется после
+    автоматических подстановок и заменяет цели документа (приоритет
+    ``table_only_document`` > ``profile_override`` > подстановки); документы
+    вне профиля валидируются по прежним правилам.
+
     Args:
         labels: :class:`Label` или сырые строки ``labels.jsonl``. Вход не
             мутируется; результат — новые объекты.
@@ -506,14 +689,18 @@ def validate_labels(
         strict: ``True`` — требовать ровно ``target_per_document × ok_documents``
             принятых; ``False`` — только отчёт о недоборе.
         target_per_document: целевое число вопросов на документ (REQ-4 = 5).
+        profile: явные профили из :func:`load_profile`; ``None`` — без профиля.
 
     Returns:
         :class:`ValidationReport`; отклонённые строки перечислены с причиной.
 
     Raises:
-        TypeError: элемент ``labels`` не :class:`Label`/mapping или
-            ``target_per_document`` не int.
-        ValueError: ``target_per_document <= 0``.
+        TypeError: элемент ``labels`` не :class:`Label`/mapping,
+            ``target_per_document`` не int, ``profile`` не mapping или его
+            значение не :class:`DocumentProfile`.
+        ValueError: ``target_per_document <= 0``; ``profile`` содержит
+            ``document_id`` вне манифеста, расходится с ключом или суммой
+            ``target_per_document``.
         EvalDataError: манифест не содержит корректного ``documents``.
     """
     if not isinstance(strict, bool):
@@ -527,6 +714,30 @@ def validate_labels(
         raise ValueError("target_per_document must be positive")
 
     documents = _manifest_documents(manifest)
+    if profile is not None:
+        if not isinstance(profile, Mapping):
+            raise TypeError("profile must be a mapping or None")
+        for document_id, document_profile in profile.items():
+            if not isinstance(document_profile, DocumentProfile):
+                raise TypeError(
+                    "profile values must be DocumentProfile; "
+                    f"got {type(document_profile).__name__}"
+                )
+            if document_profile.document_id != document_id:
+                raise ValueError(
+                    f"profile key {document_id!r} does not match "
+                    f"document_id {document_profile.document_id!r}"
+                )
+            if document_id not in documents:
+                raise ValueError(
+                    f"profile document_id {document_id!r} is not in the manifest"
+                )
+            total = sum(document_profile.targets.values())
+            if total != target_per_document:
+                raise ValueError(
+                    f"profile targets for {document_id!r} sum to {total}, "
+                    f"expected {target_per_document}"
+                )
     extracted = Path(extracted_dir)
     chunks_root = Path(chunks_dir)
 
@@ -786,6 +997,9 @@ def validate_labels(
 
         doc_chunks = chunks_for(document_id)
         table_only = doc_chunks is not None and _is_table_only(doc_chunks)
+        document_profile = (
+            None if profile is None else profile.get(document_id)
+        )
         if table_only:
             # B-E8: табличный документ без прозы — 5 вопросов типа ``table``.
             # Профиль приоритетнее обычных подстановок ``table→text`` и
@@ -795,6 +1009,15 @@ def validate_labels(
             }
             effective["table"] = target_per_document
             degraded.append(f"table_only_document: {document_id}")
+        elif document_profile is not None:
+            # Явный профиль (аудируемый файл): заменяет эффективные цели
+            # документа и вытесняет автоматические подстановки — иначе
+            # ``degraded_reasons`` противоречили бы принятому распределению.
+            effective = {
+                question_type: document_profile.targets.get(question_type, 0)
+                for question_type in QUESTION_TYPES
+            }
+            degraded.append(document_profile.as_degraded_reason())
         else:
             effective = dict(TARGET_TYPE_DISTRIBUTION)
             if doc_chunks is not None and not _has_table(doc_chunks):
