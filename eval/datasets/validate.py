@@ -13,12 +13,21 @@ E2-T2/E2-T3: ``extracted/<document_id>.meta.json`` и
 2. уникальность ``question_id``;
 3. документ есть в манифесте, ``meta.status == "ok"``;
 4. ``judge_verdict == "accept"``;
-5. ``source_sha256`` совпадает с выгрузкой;
+5. ``source_sha256`` совпадает с **``meta["markdown_sha256"]``** (sha256
+   выгруженного Markdown, REQ-4); только при отсутствии ``markdown_sha256``
+   (старые артефакты) — fallback на ``meta["source_sha256"]`` с записью
+   ``source_sha256_fallback`` в ``degraded_reasons``;
 6. ``parent_ids`` существуют среди ``parent_id`` чанков документа;
 7. ``answer_span`` после нормализации — подстрока конкатенации **всех**
    чанков указанных родителей (``parent_id=None`` — все чанки по
    ``sequence``, ТЗ §2/ADR-008);
-8. Jaccard нормализованных токенов вопроса с принятыми вопросами ``< 0.9``;
+8. Jaccard нормализованных токенов вопроса с принятыми вопросами ``< 0.9``.
+   Внутри одного ``document_id`` пары сравниваются всегда; между разными
+   документами — только если различается ``content_group``
+   (= ``meta["markdown_sha256"]``). Документы с одинаковым ``content_group``
+   (RISK-13: ``gost_report.{doc,odt,rtf,docx}`` дают идентичный Markdown)
+   могут иметь похожие вопросы: такие кросс-документные пары пропускаются и
+   считаются в ``ValidationReport.skipped_cross_group_pairs``;
 9. анти-тривиальность RISK-10: доля уникальных токенов ``answer_span``,
    входящих в вопрос, ``< 0.8``.
 
@@ -146,6 +155,8 @@ class ValidationReport:
     per_document: Mapping[str, int]
     degraded_reasons: tuple[str, ...]
     distribution_ok: bool
+    content_groups: Mapping[str, int]
+    skipped_cross_group_pairs: int
     audit_agreement: float | None = None
 
     def __post_init__(self) -> None:
@@ -159,6 +170,18 @@ class ValidationReport:
                 }
             ),
         )
+        object.__setattr__(
+            self,
+            "content_groups",
+            MappingProxyType(
+                {
+                    str(group): int(count)
+                    for group, count in sorted(self.content_groups.items())
+                }
+            ),
+        )
+        if self.skipped_cross_group_pairs < 0:
+            raise ValueError("skipped_cross_group_pairs must be non-negative")
 
     @property
     def rows(self) -> int:
@@ -212,6 +235,8 @@ class ValidationReport:
             "ok_documents": self.ok_documents,
             "documents_with_labels": self.documents_with_labels,
             "per_document": dict(self.per_document),
+            "content_groups": dict(self.content_groups),
+            "skipped_cross_group_pairs": self.skipped_cross_group_pairs,
             "rejected": len(self.rejected),
             "distribution_ok": self.distribution_ok,
             "strict_ok": self.strict_ok,
@@ -322,6 +347,20 @@ def _load_meta(extracted_dir: Path, document_id: str) -> Mapping[str, Any] | Non
     return payload if isinstance(payload, Mapping) else None
 
 
+def _content_group(meta: Mapping[str, Any]) -> str | None:
+    """``content_group`` документа — его ``markdown_sha256`` (RISK-13).
+
+    ``extract`` E2-T2 пишет ``content_group = markdown_sha256``. Если хеш
+    выгрузки отсутствует (старый артефакт), группа неизвестна (``None``) и
+    кросс-документные Jaccard-пары не пропускаются: доказать идентичность
+    содержания нельзя.
+    """
+    value = meta.get("markdown_sha256")
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
 def _load_doc_chunks(chunks_dir: Path, document_id: str) -> _DocChunks | None:
     """Артефакт чанков документа: ``recursive``, затем ``token``.
 
@@ -425,6 +464,16 @@ def validate_labels(
 ) -> ValidationReport:
     """Проверяет эталоны против манифеста, выгрузки и чанков (REQ-4/REQ-5).
 
+    ``source_sha256`` эталона сверяется с ``meta["markdown_sha256"]``: sha256
+    выгруженного Markdown — артефакта, по которому размечались вопросы. Только
+    для старых артефактов без ``markdown_sha256`` используется
+    ``meta["source_sha256"]`` (причина ``source_sha256_fallback`` в
+    ``degraded_reasons``). Jaccard между вопросами разных документов
+    считается лишь при разном ``content_group``
+    (= ``meta["markdown_sha256"]``): одинаковый Markdown (RISK-13) допускает
+    похожие вопросы, такие пары учитываются в
+    :attr:`ValidationReport.skipped_cross_group_pairs`.
+
     Args:
         labels: :class:`Label` или сырые строки ``labels.jsonl``. Вход не
             мутируется; результат — новые объекты.
@@ -494,7 +543,12 @@ def validate_labels(
     rejected: list[RejectedLabel] = []
     accepted: list[tuple[Label, frozenset[str]]] = []
     seen_ids: set[str] = set()
-    accepted_questions: list[tuple[str, frozenset[str]]] = []
+    accepted_questions: list[
+        tuple[str, str, str | None, frozenset[str]]
+    ] = []
+    degraded: list[str] = []
+    fallback_noted: set[str] = set()
+    skipped_cross_group_pairs = 0
 
     for index, item in entries:
         row = label_to_row(item) if isinstance(item, Label) else item
@@ -560,13 +614,30 @@ def validate_labels(
             )
             continue
 
-        meta_sha = meta.get("source_sha256")
-        if meta_sha != label.source_sha256:
+        markdown_sha = meta.get("markdown_sha256")
+        has_markdown_sha = (
+            isinstance(markdown_sha, str) and bool(markdown_sha.strip())
+        )
+        if has_markdown_sha:
+            expected_sha = markdown_sha
+            expected_field = "markdown_sha256"
+        else:
+            # Старые артефакты без sha256 выгрузки: провенанс по исходному
+            # файлу, но это деградация, а не молчаливая подмена контракта.
+            expected_sha = meta.get("source_sha256")
+            expected_field = "source_sha256 (markdown_sha256 missing)"
+            if document_id not in fallback_noted:
+                fallback_noted.add(document_id)
+                degraded.append(
+                    f"source_sha256_fallback: {document_id} "
+                    "(markdown_sha256 missing)"
+                )
+        if expected_sha != label.source_sha256:
             rejected.append(
                 RejectedLabel(
                     question_id,
                     "source_sha256_mismatch",
-                    "source_sha256 differs from extracted meta.json",
+                    f"source_sha256 differs from extracted {expected_field}",
                 )
             )
             continue
@@ -616,9 +687,20 @@ def validate_labels(
             continue
 
         tokens = _normalized_tokens(label.question)
+        content_group = _content_group(meta)
         best_similarity = 0.0
         best_question_id = ""
-        for other_id, other_tokens in accepted_questions:
+        for other_id, other_document, other_group, other_tokens in (
+            accepted_questions
+        ):
+            if (
+                other_document != document_id
+                and content_group is not None
+                and content_group == other_group
+            ):
+                # RISK-13: одинаковый Markdown — вопросы могут совпадать.
+                skipped_cross_group_pairs += 1
+                continue
             similarity = _jaccard(tokens, other_tokens)
             if similarity > best_similarity:
                 best_similarity = similarity
@@ -649,9 +731,10 @@ def validate_labels(
             continue
 
         accepted.append((label, tokens))
-        accepted_questions.append((question_id, tokens))
+        accepted_questions.append(
+            (question_id, document_id, content_group, tokens)
+        )
 
-    degraded: list[str] = []
     by_document: dict[str, list[tuple[Label, frozenset[str]]]] = {}
     for label, tokens in accepted:
         by_document.setdefault(label.document_id, []).append((label, tokens))
@@ -748,6 +831,13 @@ def validate_labels(
             per_document.get(label.document_id, 0) + 1
         )
 
+    # RISK-13: сколько ok-документов приходится на каждую группу контента.
+    content_groups: dict[str, int] = {}
+    for document_id in sorted(ok_ids):
+        group = _content_group(meta_for(document_id) or {})
+        if group is not None:
+            content_groups[group] = content_groups.get(group, 0) + 1
+
     accepted_labels = tuple(
         sorted(final, key=lambda label: (label.document_id, label.question_id))
     )
@@ -761,6 +851,8 @@ def validate_labels(
         per_document=per_document,
         degraded_reasons=tuple(degraded),
         distribution_ok=distribution_ok,
+        content_groups=content_groups,
+        skipped_cross_group_pairs=skipped_cross_group_pairs,
     )
 
 

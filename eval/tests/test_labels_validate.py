@@ -52,8 +52,10 @@ from eval.io.jsonl import read_json, read_jsonl
 
 DOC_A = "doc-a"
 DOC_B = "doc-b"
-SHA_A = "a" * 64
-SHA_B = "b" * 64
+DOC_C = "doc-c"
+#: sha256 исходного файла в ``meta.source_sha256`` (провенанс старого формата).
+SOURCE_SHA_A = "a" * 64
+SOURCE_SHA_B = "b" * 64
 
 MARKDOWN_A = """# Регламент приёмки
 
@@ -80,6 +82,11 @@ MARKDOWN_B = """# Отпуска
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+#: Провенанс эталона: sha256 выгруженного Markdown (``meta.markdown_sha256``).
+SHA_A = _sha256(MARKDOWN_A)
+SHA_B = _sha256(MARKDOWN_B)
 
 
 def _chunk(
@@ -348,14 +355,14 @@ def _build_dataset(tmp_path: Path) -> tuple[Path, dict, tuple[Label, ...]]:
         out,
         document_id=DOC_A,
         markdown=MARKDOWN_A,
-        source_sha256=SHA_A,
+        source_sha256=SOURCE_SHA_A,
         chunks=_chunks_a(),
     )
     _write_document(
         out,
         document_id=DOC_B,
         markdown=MARKDOWN_B,
-        source_sha256=SHA_B,
+        source_sha256=SOURCE_SHA_B,
         chunks=_chunks_b(),
     )
     manifest = {
@@ -479,6 +486,8 @@ def test_valid_dataset_is_accepted_and_written(tmp_path: Path) -> None:
     assert report.strict_ok is True
     assert report.distribution_ok is True
     assert dict(report.per_document) == {DOC_A: 5, DOC_B: 5}
+    assert dict(report.content_groups) == {SHA_A: 1, SHA_B: 1}
+    assert report.skipped_cross_group_pairs == 0
     assert report.audit_agreement is None
     assert report.labels_unreliable is False
 
@@ -631,6 +640,113 @@ def test_source_sha256_mismatch_is_rejected(tmp_path: Path) -> None:
 
     assert [row["reason"] for row in rows] == ["source_sha256_mismatch"]
     assert report.rows == 9
+
+
+def test_label_source_sha256_must_match_markdown_not_source_file(
+    tmp_path: Path,
+) -> None:
+    """REQ-4: провенанс — sha256 выгрузки, а не исходного файла."""
+    # Валидный набор использует SHA_A = markdown_sha256 и проходит (см.
+    # test_valid_dataset_is_accepted_and_written). Хэш исходного файла
+    # (SOURCE_SHA_A) при наличии markdown_sha256 — уже нарушение.
+    labels = _replace_label(
+        _valid_labels(), 0, source_sha256=SOURCE_SHA_A
+    )
+    report, rows = _single_rejection(tmp_path, labels)
+
+    assert [row["reason"] for row in rows] == ["source_sha256_mismatch"]
+    assert "markdown_sha256" in rows[0]["details"]
+    assert report.rows == 9
+
+
+def test_same_content_group_allows_similar_questions(tmp_path: Path) -> None:
+    """RISK-13: одинаковый Markdown — кросс-документные Jaccard-пары пропущены."""
+    out, manifest, labels = _build_dataset(tmp_path)
+    _write_document(
+        out,
+        document_id=DOC_C,
+        markdown=MARKDOWN_A,
+        source_sha256="c" * 64,
+        chunks=_chunks_a(),
+    )
+    extended_manifest = {
+        **manifest,
+        "documents": [
+            *manifest["documents"],
+            {
+                "document_id": DOC_C,
+                "path": "c.md",
+                "format": "md",
+                "sha256": "3" * 64,
+                "size_bytes": len(MARKDOWN_A),
+                "parser_route": "dedoc",
+            },
+        ],
+    }
+    labels_c = tuple(
+        replace(
+            label,
+            document_id=DOC_C,
+            question_id=label.question_id.replace("q-a", "q-c"),
+        )
+        for label in labels
+        if label.document_id == DOC_A
+    )
+
+    report, _ = _validate((*labels, *labels_c), out, extended_manifest)
+
+    assert report.rejected == ()
+    assert report.rows == 15
+    assert report.strict_ok is True
+    assert dict(report.content_groups) == {SHA_A: 2, SHA_B: 1}
+    assert report.skipped_cross_group_pairs > 0
+
+
+def test_different_content_groups_still_reject_near_duplicates(
+    tmp_path: Path,
+) -> None:
+    """Разные content_group: Jaccard >= 0.9 по-прежнему блокирует пару."""
+    labels = _valid_labels()
+    near_duplicate = replace(
+        labels[5],
+        question=labels[0].question + " дополнительно",
+        answer_span="сведения о графике отпусков сотрудников",
+    )
+    mutated = (*labels[:5], near_duplicate, *labels[6:])
+
+    report, rows = _single_rejection(tmp_path, mutated)
+
+    assert [row["reason"] for row in rows] == ["duplicate_question"]
+    similarity = float(rows[0]["details"].split("=")[1].split()[0])
+    assert similarity >= JACCARD_THRESHOLD
+    assert report.rows == 9
+
+
+def test_missing_markdown_sha256_falls_back_to_source_with_degraded_reason(
+    tmp_path: Path,
+) -> None:
+    """Старые артефакты: fallback на source_sha256 не падает и деградирует."""
+    out, manifest, labels = _build_dataset(tmp_path)
+    meta_path = out / "extracted" / f"{DOC_A}.meta.json"
+    meta = read_json(meta_path)
+    meta.pop("markdown_sha256")
+    _write_json(meta_path, meta)
+    labels = tuple(
+        replace(label, source_sha256=SOURCE_SHA_A)
+        if label.document_id == DOC_A
+        else label
+        for label in labels
+    )
+
+    report, _ = _validate(labels, out, manifest)
+
+    assert report.rejected == ()
+    assert report.rows == 10
+    assert any(
+        reason.startswith("source_sha256_fallback")
+        for reason in report.degraded_reasons
+    )
+    assert SHA_A not in report.content_groups
 
 
 def test_question_jaccard_above_threshold_is_rejected(tmp_path: Path) -> None:
