@@ -1,0 +1,200 @@
+{
+  "corpus_root": "input",
+  "coverage": "degraded",
+  "degraded_reasons": [
+    "missing_formats: csv, htm, tsv, xls",
+    "docs_per_format_lt_2: doc, html, md, odt, rtf, txt, xlsx, xml"
+  ],
+  "docs_per_format": {
+    "doc": 1,
+    "docx": 4,
+    "html": 1,
+    "md": 1,
+    "odt": 1,
+    "pdf": 9,
+    "rtf": 1,
+    "txt": 1,
+    "xlsx": 1,
+    "xml": 1
+  },
+  "documents": [
+    {
+      "document_id": "794940ed-3f96-5a52-b2b4-f6bb1ceda3ef",
+      "format": "docx",
+      "parser_route": "dedoc",
+      "path": "2023.docx",
+      "sha256": "4323583630e13fe7ca87853aafc2b4370c807bdbe73c00ddb9bc87f28a8e7cc3",
+      "size_bytes": 34519
+    },
+    {
+      "document_id": "18648870-efc3-580b-ab06-6a0ab92199e2",
+      "format": "pdf",
+      "parser_route": "docling_subprocess",
+      "path": "Chunk_Twice.pdf",
+      "sha256": "363e91aa13425a9c937335266fad8cc95157d5f6a9f7e4d40f46ac62f7d7037d",
+      "size_bytes": 13310311
+    },
+    {
+      "document_id": "2806304d-283a-5e99-9596-772deea2d53b",
+      "format": "pdf",
+      "parser_route": "docling_subprocess",
+      "path": "DistilDoc.pdf",
+      "sha256": "c8174c634f6159fb2c0acb12dc377912bd8eba1dac4d8bb565a83dc877165da2",
+      "size_bytes": 4342456
+    },
+    {
+      "document_id": "fdb911d1-5683-5591-99c9-891ff0bd7e40",
+      "format": "pdf",
+      "parser_route": "docling_subprocess",
+      "path": "ML-CV-Engineer.pdf",
+      "sha256": "5516c82601538d4ef43a59ddfaeb6a60f1e9d79174e794b5a873afd5877564e6",
+      "size_bytes": 69453
+    },
+    {
+      "document_id": "c364013b-daad-56d9-943c-22916d545931",
+      "format": "pdf",
+      "parser_route": "docling_subprocess",
+      "path": "PDF_ONLY_TEXT.pdf",
+      "sha256": "7bcbd32a589381b68e0611f9bdeecda8a0cfacd1631bbf6eed4e48ddd79e4841",
+      "size_bytes": 90263
+    },
+    {
+      "document_id": "77db4ac9-b099-5fb5-a017-83d178d95f7d",
+      "format": "pdf",
+      "parser_route": "docling_subprocess",
+      "path": "Reinforcement learning.pdf",
+      "sha256": "fcadde12763c4106832b8ca0bf26163112cd7b78f33aa0b282d9218904975fc6",
+      "size_bytes": 277679
+    },
+    {
+      "document_id": "1ea190eb-788a-569c-ba4a-e74dfffaf88b",
+      "format": "pdf",
+      "parser_route": "docling_subprocess",
+      "path": "gost_r_43.0.11-2014.pdf",
+      "sha256": "ae8a2db46cac3c4a6ccf71fcb9602f1292976d85a4855a26042c61424f294712",
+      "size_bytes": 124513
+    },
+    {
+      "document_id": "337e3a59-81ed-598b-a322-a4b17733ee6f",
+      "format": "pdf",
+      "parser_route": "docling_subprocess",
+      "path": "gost_r_70289-2022.pdf",
+      "sha256": "fe81692e7f1e9e38def1bfc43b8baf53140de913927146c012972622bbd548a8",
+      "size_bytes": 1256714
+    },
+    {
+      "document_id": "80ae1592-1c37-5fcc-b1be-e8befecb3176",
+      "format": "doc",
+      "parser_route": "dedoc",
+      "path": "gost_report.doc",
+      "sha256": "04459cbaa7e0338f7c03dfd97cfb93026581303e20897f4e6e922d99cfbde50c",
+      "size_bytes": 139776
+    },
+    {
+      "document_id": "941a5ae6-760b-5c81-946e-4326a3fa6851",
+      "format": "docx",
+      "parser_route": "dedoc",
+      "path": "gost_report.docx",
+      "sha256": "56de66d9135ff5d8c2e4170209ed5251187cf41ddabc82ac5b14b5cc595171dd",
+      "size_bytes": 49904
+    },
+    {
+      "document_id": "8baa7f90-3d0a-5b1c-883e-22098196a3ff",
+      "format": "html",
+      "parser_route": "dedoc",
+      "path": "gost_report.html",
+      "sha256": "c2ca2ddf39b57005bf146fb4b8518ac2252034a34379e40de839c985d0ae32d7",
+      "size_bytes": 57698
+    },
+    {
+      "document_id": "90d95ab0-e491-5440-8988-05c090ee715a",
+      "format": "md",
+      "parser_route": "dedoc",
+      "path": "gost_report.md",
+      "sha256": "2cb560c87a47392151a15bad5974297b5fd5082914b94a2d401511e042ce1a60",
+      "size_bytes": 53940
+    },
+    {
+      "document_id": "5b77a87c-8850-5586-9d36-66e23094435a",
+      "format": "odt",
+      "parser_route": "dedoc",
+      "path": "gost_report.odt",
+      "sha256": "3742883ecd07070d47402ac84047598f5961589419b3a491f367332e29a80652",
+      "size_bytes": 32867
+    },
+    {
+      "document_id": "a8c9144d-ba14-5343-ae3e-3de7d24e90a3",
+      "format": "pdf",
+      "parser_route": "docling_subprocess",
+      "path": "gost_report.pdf",
+      "sha256": "88c71001019877db7d2c612a4715f7f798fb7d755d64690752dc89928b4b7b04",
+      "size_bytes": 65363
+    },
+    {
+      "document_id": "537b1ca3-8533-5d24-9d8b-1da5c271571b",
+      "format": "rtf",
+      "parser_route": "dedoc",
+      "path": "gost_report.rtf",
+      "sha256": "799650817e32a00c72b41c5b94f20e2ca2c43f4d8d5483ccc1eb270f2a615a32",
+      "size_bytes": 430718
+    },
+    {
+      "document_id": "d8a2fb1f-c0b1-594b-9d0d-cd73959c6deb",
+      "format": "txt",
+      "parser_route": "dedoc",
+      "path": "gost_report.txt",
+      "sha256": "4ff686095eb00b61ec4c091392932240714807d80d14b5dd0197afdda51db5dc",
+      "size_bytes": 56454
+    },
+    {
+      "document_id": "c5b19d07-3ed1-5fea-a81f-8eacd2d4d2df",
+      "format": "xml",
+      "parser_route": "dedoc",
+      "path": "gost_report.xml",
+      "sha256": "785813e59aeb54d032d3e41d1766f0d37579b106e06f49e5e0de79de20df6c9c",
+      "size_bytes": 66090
+    },
+    {
+      "document_id": "006ac3cc-f9b7-5385-945a-67391ee0fe5e",
+      "format": "pdf",
+      "parser_route": "docling_subprocess",
+      "path": "lovepdf.pdf",
+      "sha256": "425789dadda3f86ce7dc552ffdf04fa5b9d99422323894a167db155f0b8548e0",
+      "size_bytes": 5740450
+    },
+    {
+      "document_id": "5ae0d8f3-b68a-53eb-8833-e70fcfcfafd5",
+      "format": "xlsx",
+      "parser_route": "dedoc",
+      "path": "Реестр_1000_запросов.xlsx",
+      "sha256": "b2547cdec1bd5358da168290eea49d00e6800e2493088372e2e8bc14221a9184",
+      "size_bytes": 101151
+    },
+    {
+      "document_id": "ca3df2b6-9e78-5823-aeb7-a0e438bb762e",
+      "format": "docx",
+      "parser_route": "dedoc",
+      "path": "проект постановления ПРФ.docx",
+      "sha256": "25dfd0d9b8fc389fe41b8d34779cbee6904fc4922de99abe6174f4c7c9a1d262",
+      "size_bytes": 26606
+    },
+    {
+      "document_id": "330be406-ce72-5ded-bb3f-b335448acaf6",
+      "format": "docx",
+      "parser_route": "dedoc",
+      "path": "ресурс бфо.docx",
+      "sha256": "a783bf434c63c6736595d3a3a71511e481c15a6a8496a3da2066b86c2cbb1376",
+      "size_bytes": 39611
+    }
+  ],
+  "files_total": 21,
+  "formats_covered": 10,
+  "input_sha256": "0140c5405bee378b6c17decd05db6735a809b7b39bd3be2201c2092ff796bff7",
+  "missing_formats": [
+    "csv",
+    "htm",
+    "tsv",
+    "xls"
+  ],
+  "schema_version": 1
+}
