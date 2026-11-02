@@ -2,4 +2,14 @@
 
 from __future__ import annotations
 
-__all__ = ["chunk", "extract", "integrity", "load", "manifest", "pdf_worker"]
+__all__ = [
+    "audit",
+    "chunk",
+    "extract",
+    "integrity",
+    "labels",
+    "load",
+    "manifest",
+    "pdf_worker",
+    "validate",
+]

@@ -1,5 +1,5 @@
-"""CLI харнесса: ``smoke``, ``manifest``, ``extract`` и ``chunk``
-(REQ-1, REQ-2, REQ-3, REQ-15).
+"""CLI харнесса: ``smoke``, ``manifest``, ``extract``, ``chunk``,
+``validate-labels`` и ``sample-audit`` (REQ-1…REQ-5, REQ-15, REQ-26).
 
 Модуль лёгкий: тяжёлый smoke-контур, обход корпуса, парсеры и чанкер
 импортируются только в обработчике команды, поэтому
@@ -14,6 +14,13 @@
         --out eval/datasets/local [--force] [--only <document_id>]
     python -m eval.cli chunk --manifest eval/datasets/local/manifest.json \\
         --out eval/datasets/local [--force] [--chunkers recursive,token]
+    python -m eval.cli validate-labels --labels eval/datasets/local/labels.jsonl \\
+        --manifest eval/datasets/local/manifest.json \\
+        --extracted eval/datasets/local/extracted \\
+        --chunks eval/datasets/local/chunks \\
+        --out eval/datasets/local [--permissive] [--audit labels_audit.jsonl]
+    python -m eval.cli sample-audit --labels eval/datasets/local/labels.jsonl \\
+        --out eval/datasets/local/labels_audit.jsonl --seed 42
 """
 
 from __future__ import annotations
@@ -148,6 +155,82 @@ def _parser() -> argparse.ArgumentParser:
         default=8192,
         help="лимит эмбеддера для overflow_share (default: 8192)",
     )
+
+    validate_labels = subparsers.add_parser(
+        "validate-labels",
+        help="валидация эталонов против манифеста, выгрузки и чанков",
+    )
+    validate_labels.add_argument(
+        "--labels",
+        type=Path,
+        default=None,
+        help="labels.jsonl (default: eval/datasets/local/labels.jsonl)",
+    )
+    validate_labels.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="manifest.json (default: eval/datasets/local/manifest.json)",
+    )
+    validate_labels.add_argument(
+        "--extracted",
+        type=Path,
+        default=None,
+        help="каталог extracted/ (default: eval/datasets/local/extracted)",
+    )
+    validate_labels.add_argument(
+        "--chunks",
+        type=Path,
+        default=None,
+        help="каталог chunks/ (default: eval/datasets/local/chunks)",
+    )
+    validate_labels.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="куда писать labels.jsonl и labels_rejected.jsonl "
+        "(default: eval/datasets/local)",
+    )
+    validate_labels.add_argument(
+        "--permissive",
+        action="store_true",
+        help="без требования ровно 5 × ok-документов; недобор только в отчёте",
+    )
+    validate_labels.add_argument(
+        "--audit",
+        type=Path,
+        default=None,
+        help="labels_audit.jsonl для audit_agreement и флага labels_unreliable",
+    )
+
+    sample_audit = subparsers.add_parser(
+        "sample-audit",
+        help="детерминированная выборка 10%% эталонов для ручного аудита",
+    )
+    sample_audit.add_argument(
+        "--labels",
+        type=Path,
+        default=None,
+        help="labels.jsonl (default: eval/datasets/local/labels.jsonl)",
+    )
+    sample_audit.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="labels_audit.jsonl (default: eval/datasets/local/labels_audit.jsonl)",
+    )
+    sample_audit.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="seed выборки (default: 42)",
+    )
+    sample_audit.add_argument(
+        "--fraction",
+        type=float,
+        default=0.10,
+        help="доля выборки (default: 0.10)",
+    )
     return parser
 
 
@@ -271,6 +354,139 @@ def _run_chunk(
     return EXIT_OK
 
 
+def _run_validate_labels(
+    labels_path: Path | None,
+    manifest_path: Path | None,
+    extracted: Path | None,
+    chunks: Path | None,
+    out: Path | None,
+    *,
+    permissive: bool,
+    audit: Path | None,
+) -> int:
+    """Валидирует эталоны и пишет ``labels.jsonl``/``labels_rejected.jsonl``.
+
+    Пустой/нечитаемый файл эталонов — понятное сообщение и код 2 без
+    traceback (REQ-5). Strict-режим требует ровно 5 × ok-документов; в
+    permissive недобор только фиксируется в отчёте.
+    """
+    from eval.datasets.audit import audit_agreement, audited_count, load_audit
+    from eval.datasets.labels import LABELS_FILE
+    from eval.datasets.validate import validate_labels, write_validation_outputs
+    from eval.io.jsonl import read_json, read_jsonl
+
+    target = Path(out) if out is not None else _default_datasets_dir()
+    labels_target = (
+        Path(labels_path) if labels_path is not None else target / LABELS_FILE
+    )
+    manifest_target = (
+        Path(manifest_path) if manifest_path is not None else _default_manifest_path()
+    )
+    extracted_dir = (
+        Path(extracted) if extracted is not None else target / "extracted"
+    )
+    chunks_dir = Path(chunks) if chunks is not None else target / "chunks"
+
+    try:
+        rows = read_jsonl(labels_target)
+    except Exception as exc:  # граница команды: битый/отсутствующий файл
+        print(
+            f"eval validate-labels: cannot read labels "
+            f"({type(exc).__name__}: {exc})",
+            file=sys.stderr,
+        )
+        return EXIT_FAILURE
+    if not rows:
+        print(
+            "eval validate-labels: labels are empty — generate labels first "
+            f"({labels_target.name})",
+            file=sys.stderr,
+        )
+        return EXIT_FAILURE
+
+    manifest = read_json(manifest_target)
+    report = validate_labels(
+        rows,
+        manifest,
+        extracted_dir,
+        chunks_dir,
+        strict=not permissive,
+    )
+
+    if audit is not None:
+        audit_rows = load_audit(audit)
+        if audited_count(audit_rows):
+            report = report.with_audit_agreement(audit_agreement(audit_rows))
+
+    accepted_path, rejected_path = write_validation_outputs(target, report)
+    for rejection in report.rejected[:10]:
+        print(
+            f"eval validate-labels: rejected {rejection.question_id}: "
+            f"{rejection.reason}: {rejection.details}",
+            file=sys.stderr,
+        )
+    if len(report.rejected) > 10:
+        print(
+            f"eval validate-labels: ... and {len(report.rejected) - 10} more "
+            f"rejections → {rejected_path.name}",
+            file=sys.stderr,
+        )
+    agreement = (
+        "n/a" if report.audit_agreement is None else f"{report.audit_agreement:.3f}"
+    )
+    print(
+        "eval validate-labels: "
+        f"accepted={report.rows} rejected={len(report.rejected)} "
+        f"ok_documents={report.ok_documents} expected={report.expected_total} "
+        f"strict={report.strict} strict_ok={report.strict_ok} "
+        f"distribution_ok={report.distribution_ok} "
+        f"audit_agreement={agreement} "
+        f"labels_unreliable={report.labels_unreliable} "
+        f"degraded={len(report.degraded_reasons)} → {target} "
+        f"({accepted_path.name}, {rejected_path.name})"
+    )
+
+    if permissive:
+        return EXIT_OK if report.rows else EXIT_FAILURE
+    return EXIT_OK if report.strict_ok else EXIT_FAILURE
+
+
+def _run_sample_audit(
+    labels_path: Path | None,
+    out: Path | None,
+    *,
+    seed: int,
+    fraction: float,
+) -> int:
+    """Детерминированная выборка 10% и шаблон ``labels_audit.jsonl`` (REQ-26)."""
+    from eval.datasets.audit import sample_audit, write_audit_template
+    from eval.datasets.labels import LABELS_FILE, load_labels
+
+    target_dir = _default_datasets_dir()
+    labels_target = (
+        Path(labels_path) if labels_path is not None else target_dir / LABELS_FILE
+    )
+    audit_target = (
+        Path(out) if out is not None else target_dir / "labels_audit.jsonl"
+    )
+    labels = load_labels(labels_target)
+    if not labels:
+        print(
+            "eval sample-audit: labels are empty — nothing to audit "
+            f"({labels_target.name})",
+            file=sys.stderr,
+        )
+        return EXIT_FAILURE
+    sample = sample_audit(labels, fraction=fraction, seed=seed)
+    written = write_audit_template(audit_target, sample)
+    print(
+        "eval sample-audit ok: "
+        f"sampled={len(sample)} of {len(labels)} seed={seed} "
+        f"rows={written} → {audit_target}"
+    )
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Точка входа CLI; возвращает код процесса (0/2)."""
     args = _parser().parse_args(argv)
@@ -295,6 +511,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 force=args.force,
                 chunkers=args.chunkers,
                 embedding_max_tokens=args.embedding_max_tokens,
+            )
+        if args.command == "validate-labels":
+            return _run_validate_labels(
+                args.labels,
+                args.manifest,
+                args.extracted,
+                args.chunks,
+                args.out,
+                permissive=args.permissive,
+                audit=args.audit,
+            )
+        if args.command == "sample-audit":
+            return _run_sample_audit(
+                args.labels,
+                args.out,
+                seed=args.seed,
+                fraction=args.fraction,
             )
     except Exception as exc:  # граница CLI: любой сбой прогона → код 2
         print(
