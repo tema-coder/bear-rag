@@ -7,6 +7,7 @@ __all__ = [
     "chunk",
     "extract",
     "integrity",
+    "judge",
     "labels",
     "load",
     "manifest",
