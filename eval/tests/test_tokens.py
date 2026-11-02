@@ -1,4 +1,8 @@
-"""Тесты BPE-токенизации (REQ-3, G-5): офлайн, детерминированно, по нормализации."""
+"""Тесты токенизации (REQ-3, G-5): офлайн, детерминированно, по нормализации.
+
+``tokenize``/``token_count`` — BPE (сверяются с прод-``count_tokens``);
+``unique_tokens`` для покрытия текста — нормализованные whitespace-токены.
+"""
 
 from __future__ import annotations
 
@@ -39,13 +43,27 @@ def test_token_count_matches_rag_parser_count_tokens() -> None:
     assert token_count(text) == count_tokens(normalize(text))
 
 
-def test_unique_tokens_is_frozenset_subset_of_tokens() -> None:
-    text = "мама мыла раму мама"
-    tokens = tokenize(text)
+def test_unique_tokens_are_normalized_whitespace_tokens() -> None:
+    """Покрытие считается словами (G-5), а не BPE-токенами."""
+    text = "Мама, мыла  раму\tмама!"
     unique = unique_tokens(text)
     assert isinstance(unique, frozenset)
-    assert unique == frozenset(tokens)
-    assert len(unique) < len(tokens)
+    assert unique == frozenset({"мама", "мыла", "раму"})
+    assert unique == frozenset(normalize(text).split())
+    assert unique == frozenset({"мама", "мыла", "раму"})
+    assert unique != frozenset(tokenize(text))
+
+
+def test_unique_tokens_are_position_independent() -> None:
+    """Первое слово чанка не теряется: пробел/позиция не влияют на множество."""
+    assert unique_tokens("gamma delta") == unique_tokens("alpha gamma delta") - {
+        "alpha"
+    }
+
+
+def test_unique_tokens_validation() -> None:
+    with pytest.raises(TypeError):
+        unique_tokens(None)  # type: ignore[arg-type]
 
 
 def test_special_token_like_text_does_not_raise() -> None:

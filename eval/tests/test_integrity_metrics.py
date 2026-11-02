@@ -56,19 +56,9 @@ _LOST_WORDS: tuple[str, ...] = (
 )
 
 
-def _anchored(words: tuple[str, ...]) -> str:
-    """Текст чанка, у которого первое слово повторено (см. docstring модуля).
-
-    Первый токен строки BPE кодирует без ведущего пробела; повтор слова
-    добавляет в множество токенов чанка вариант с пробелом, который и
-    встречается в Markdown. Иначе граница чанка давала бы ложную «потерю».
-    """
-    return " ".join((words[0], *words))
-
-
 _AC3_CHUNK_TEXTS: tuple[str, str] = (
-    _anchored(_KEPT_WORDS[:45]),
-    _anchored(_KEPT_WORDS[45:]),
+    " ".join(_KEPT_WORDS[:45]),
+    " ".join(_KEPT_WORDS[45:]),
 )
 
 _AC3_MARKDOWN = f"""# Stone bridge
@@ -209,6 +199,29 @@ def test_overlapping_chunks_do_not_double_count() -> None:
     assert metrics.text_coverage < 1.0
 
 
+def test_text_coverage_is_full_when_chunks_start_with_new_words() -> None:
+    """Границы чанков не «теряют» первое слово (G-5, регрессия BPE-бага)."""
+    markdown = "alpha beta gamma delta"
+    chunks = (
+        _chunk("alpha beta", token_count=2, sequence=0),
+        _chunk("gamma delta", token_count=2, sequence=1),
+    )
+    metrics = compute_integrity(
+        IntegrityInput(markdown=markdown, chunks=chunks, embedding_max_tokens=100)
+    )
+    assert metrics.text_coverage == 1.0
+
+
+def test_text_coverage_ignores_punctuation_and_case() -> None:
+    """Слова сравниваются после нормализации: пунктуация и регистр не потери."""
+    markdown = "Ёлка, ЗЕЛЁНАЯ; ёж.\n"
+    chunks = (_chunk("елка зеленая еж"),)
+    metrics = compute_integrity(
+        IntegrityInput(markdown=markdown, chunks=chunks, embedding_max_tokens=100)
+    )
+    assert metrics.text_coverage == 1.0
+
+
 # --- header_coverage -------------------------------------------------------
 
 
@@ -238,12 +251,12 @@ def test_header_coverage_without_headers_is_full() -> None:
     assert metrics.header_coverage == 1.0
 
 
-def test_header_without_alnum_content_is_excluded() -> None:
-    """Заголовок «# ---» покрывать нечем — он не тянет метрику вниз."""
+def test_header_without_alnum_content_counts_as_uncovered() -> None:
+    """Знаменатель — все заголовки (REQ-3 п.2): «# ---» не покрыт → 0."""
     metrics = compute_integrity(
         IntegrityInput(markdown="# ---\n\nalpha\n", chunks=(), embedding_max_tokens=8)
     )
-    assert metrics.header_coverage == 1.0
+    assert metrics.header_coverage == 0.0
 
 
 def test_atx_headers_ignores_deeper_levels_and_inline_hashes() -> None:
@@ -518,6 +531,26 @@ def test_integrity_input_snapshots_chunk_sequence() -> None:
     chunks.append(_chunk("beta", token_count=1, sequence=1))
     assert len(source.chunks) == 1
     assert source.chunks[0].text == "alpha"
+
+
+def test_integrity_input_is_a_deep_snapshot() -> None:
+    """Мутация исходного Chunk/metadata после снимка не меняет метрики."""
+    chunk = _chunk("alpha", token_count=1, parent_id="h_1")
+    source = IntegrityInput(
+        markdown="alpha", chunks=(chunk,), embedding_max_tokens=10
+    )
+    before = compute_integrity(source)
+
+    chunk.text = "совершенно другой текст"
+    chunk.metadata["parent_id"] = "h_9"
+    chunk.metadata["block_type"] = "table"
+    chunk.token_count = 10_000
+
+    after = compute_integrity(source)
+    assert after == before
+    assert after.parent_id_coverage == 1.0
+    assert after.header_parent_share == 1.0
+    assert after.table_chunks == 0
 
 
 def test_integrity_input_validation() -> None:

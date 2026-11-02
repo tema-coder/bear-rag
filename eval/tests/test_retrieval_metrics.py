@@ -277,6 +277,68 @@ def test_ndcg_k_larger_than_output_is_stable() -> None:
     assert ndcg_at_k(Q1_HITS, Q1, 20, index) == ndcg_at_k(Q1_HITS, Q1, 5, index)
 
 
+# --- N_rel согласован с is_relevant для документной единицы (M-2) ----------
+
+
+def test_ndcg_document_gold_with_section_hits_is_one() -> None:
+    """``(doc, None)`` покрывает и корневой, и секционный чанк: nDCG = 1.0.
+
+    Регрессия: раньше ``N_rel((doc, None))`` считал все чанки документа, а
+    ``is_relevant`` признавал только корневые, поэтому выдача из двух
+    релевантных чанков давала ``nDCG ≈ 0.613`` вместо ``1.0``.
+    """
+    chunks = (
+        CorpusChunk("c1", DOC, "root text", None, chunk_order=0, sequence=0),
+        CorpusChunk("c2", DOC, "header text", "h_1", chunk_order=0, sequence=1),
+    )
+    index = CorpusIndex.from_chunks(chunks)
+    gold = GoldQuestion("q", DOC, (None,), "root text")
+    hits = (Hit("c1", DOC, None, 1), Hit("c2", DOC, "h_1", 2))
+    assert index.n_relevant(gold.units) == 2
+    assert is_relevant(hits[0], gold, index) is True
+    assert is_relevant(hits[1], gold, index) is True
+    assert ndcg_at_k(hits, gold, 5, index) == pytest.approx(1.0, abs=_DEC)
+
+
+def test_ndcg_document_without_headers_is_correct() -> None:
+    """Документ без заголовков: N_rel = числу чанков, nDCG по выдаче полный."""
+    chunks = (
+        CorpusChunk("r1", DOC, "root one", None, sequence=0),
+        CorpusChunk("r2", DOC, "root two", None, sequence=1),
+    )
+    index = CorpusIndex.from_chunks(chunks)
+    gold = GoldQuestion("q", DOC, (None,), "root one")
+    hits = (Hit("r1", DOC, None, 1), Hit("r2", DOC, None, 2))
+    assert index.n_relevant(gold.units) == 2
+    assert ndcg_at_k(hits, gold, 5, index) == pytest.approx(1.0, abs=_DEC)
+
+
+def test_n_relevant_matches_is_relevant_predicate() -> None:
+    """Инвариант M-2: ``N_rel`` = число чанков, релевантных по ``is_relevant``."""
+    index = _index()
+    gold_questions = (
+        *QUESTIONS,
+        GoldQuestion("qd", DOC, (None,), "alpha one"),
+        GoldQuestion("qmix", DOC, ("h_1", None), "alpha one"),
+    )
+    for gold in gold_questions:
+        relevant = sum(
+            1
+            for chunk in _CORPUS
+            if is_relevant(
+                Hit(chunk.chunk_id, chunk.document_id, chunk.parent_id, 1),
+                gold,
+                index,
+            )
+        )
+        assert index.n_relevant(gold.units) == relevant, gold.question_id
+
+
+def test_n_relevant_rejects_non_units() -> None:
+    with pytest.raises(TypeError):
+        _index().n_relevant(("h_1",))  # type: ignore[arg-type]
+
+
 # --- Модели, валидация, неизменяемость ------------------------------------
 
 
@@ -284,10 +346,12 @@ def test_is_relevant_uses_document_and_parent_only() -> None:
     index = _index()
     assert is_relevant(Hit("c1", DOC, "h_1", 1), Q1, index) is True
     assert is_relevant(Hit("c4", DOC, "h_2", 1), Q1, index) is False
-    # Документная единица: parent_id=None совпадает только с (doc, None).
+    # Документная единица — весь документ: любой чанк документа релевантен.
     doc_gold = GoldQuestion("qd", DOC, (None,), "alpha one")
     assert is_relevant(Hit("c1", DOC, None, 1), doc_gold, index) is True
-    assert is_relevant(Hit("c1", DOC, "h_1", 1), doc_gold, index) is False
+    assert is_relevant(Hit("c1", DOC, "h_1", 1), doc_gold, index) is True
+    # Чужой документ по-прежнему не релевантен.
+    assert is_relevant(Hit("c1", "other", None, 1), doc_gold, index) is False
 
 
 def test_document_unit_n_rel_counts_all_chunks() -> None:
@@ -295,6 +359,11 @@ def test_document_unit_n_rel_counts_all_chunks() -> None:
     assert index.n_relevant((DOC_UNIT,)) == 5
     assert index.n_relevant((H1,)) == 3
     assert index.n_relevant((H1, H2)) == 5
+    # Пересечение единиц не даёт двойного счёта: N_rel — различные чанки.
+    assert index.n_relevant((DOC_UNIT, H1)) == 5
+    # chunk_count — размер для сборки родителя, не N_rel.
+    assert index.chunk_count(DOC_UNIT) == 5
+    assert index.chunk_count(H1) == 3
     # Документная единица собирается по sequence: c1..c5.
     assert [chunk.chunk_id for chunk in index.chunks_of(DOC_UNIT)] == [
         "c1",
@@ -450,3 +519,125 @@ def test_wrong_types_are_rejected() -> None:
         evaluate_retrieval([("q",)], {}, index)  # type: ignore[list-item]
     with pytest.raises(TypeError):
         evaluate_retrieval((Q1,), [], index)  # type: ignore[arg-type]
+
+
+# --- Валидация моделей (per-file coverage models.py ≥ 90%) -----------------
+
+
+def test_gold_unit_validation_and_covers() -> None:
+    with pytest.raises(TypeError):
+        GoldUnit(1, None)  # type: ignore[arg-type]
+    with pytest.raises(EvalDataError):
+        GoldUnit("   ", None)
+    with pytest.raises(TypeError):
+        GoldUnit(DOC, 1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        GoldUnit(DOC, None).covers("h_1")  # type: ignore[arg-type]
+
+    assert GoldUnit(DOC, "h_1").as_tuple() == (DOC, "h_1")
+    assert GoldUnit(DOC, None).covers(GoldUnit(DOC, "h_1")) is True
+    assert GoldUnit(DOC, "h_1").covers(GoldUnit(DOC, None)) is False
+    assert GoldUnit(DOC, "h_1").covers(GoldUnit("other", "h_1")) is False
+    assert GoldUnit(DOC, "h_1").covers(H1) is True
+
+
+def test_gold_question_validation_branches() -> None:
+    with pytest.raises(TypeError):
+        GoldQuestion(1, DOC, ("h_1",), "span")  # type: ignore[arg-type]
+    with pytest.raises(EvalDataError):
+        GoldQuestion("q", "   ", ("h_1",), "span")
+    with pytest.raises(TypeError):
+        GoldQuestion("q", DOC, "h_1", "span")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        GoldQuestion("q", DOC, 42, "span")  # type: ignore[arg-type]
+    with pytest.raises(EvalDataError):
+        GoldQuestion("q", DOC, (), "span")
+    with pytest.raises(TypeError):
+        GoldQuestion("q", DOC, ("h_1",), 1)  # type: ignore[arg-type]
+
+
+def test_corpus_chunk_validation_branches() -> None:
+    with pytest.raises(TypeError):
+        CorpusChunk(1, DOC, "text", None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        CorpusChunk("c", DOC, 1, None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        CorpusChunk("c", DOC, "text", None, chunk_order="0")  # type: ignore[arg-type]
+    with pytest.raises(EvalDataError):
+        CorpusChunk("c", DOC, "text", None, chunk_order=-1)
+    with pytest.raises(TypeError):
+        CorpusChunk("c", DOC, "text", None, sequence=True)  # type: ignore[arg-type]
+    with pytest.raises(EvalDataError):
+        CorpusChunk("c", DOC, "text", None, sequence=-1)
+    with pytest.raises(TypeError):
+        CorpusChunk.from_payload([])  # type: ignore[arg-type]
+    with pytest.raises(EvalDataError):
+        CorpusChunk.from_payload(
+            {"chunk_id": "x", "document_id": DOC, "text": "t", "sequence": -1}
+        )
+    with pytest.raises(EvalDataError):
+        CorpusChunk.from_payload(
+            {"chunk_id": "x", "document_id": DOC, "text": "t", "chunk_order": -1}
+        )
+
+
+def test_corpus_index_validation_branches() -> None:
+    with pytest.raises(TypeError):
+        CorpusIndex(chunks_by_unit=[], unit_by_chunk={})  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        CorpusIndex(chunks_by_unit={}, unit_by_chunk=[])  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        CorpusIndex(chunks_by_unit={"x": ()}, unit_by_chunk={})  # type: ignore[dict-item]
+    with pytest.raises(TypeError):
+        CorpusIndex(chunks_by_unit={H1: 42}, unit_by_chunk={})  # type: ignore[dict-item]
+    with pytest.raises(TypeError):
+        CorpusIndex(
+            chunks_by_unit={H1: ("x",)},  # type: ignore[dict-item]
+            unit_by_chunk={"x": H1},
+        )
+    with pytest.raises(TypeError):
+        CorpusIndex(
+            chunks_by_unit={},
+            unit_by_chunk={"c": "h_1"},  # type: ignore[dict-item]
+        )
+    # Документная единица не может содержать чанк другого документа.
+    with pytest.raises(EvalDataError):
+        CorpusIndex(
+            chunks_by_unit={GoldUnit("a", None): (CorpusChunk("c", "b", "t"),)},
+            unit_by_chunk={"c": GoldUnit("b", None)},
+        )
+    # Секционная единица не может содержать чанк другой секции.
+    with pytest.raises(EvalDataError):
+        CorpusIndex(
+            chunks_by_unit={H1: (CorpusChunk("c", DOC, "t", "h_2"),)},
+            unit_by_chunk={"c": GoldUnit(DOC, "h_2")},
+        )
+    # Инвариант согласованности карт: чанк должен быть в unit_by_chunk.
+    with pytest.raises(EvalDataError):
+        CorpusIndex(
+            chunks_by_unit={H1: (CorpusChunk("c", DOC, "t", "h_1"),)},
+            unit_by_chunk={},
+        )
+    with pytest.raises(EvalDataError):
+        CorpusIndex(
+            chunks_by_unit={H1: (CorpusChunk("c", DOC, "t", "h_1"),)},
+            unit_by_chunk={"c": H2},
+        )
+
+
+def test_corpus_index_and_ordered_hits_validation() -> None:
+    with pytest.raises(TypeError):
+        CorpusIndex.from_chunks(("not a chunk",))  # type: ignore[arg-type]
+    with pytest.raises(EvalDataError):
+        CorpusIndex.from_chunks(
+            (
+                CorpusChunk("c", DOC, "one", None),
+                CorpusChunk("c", DOC, "two", None),
+            )
+        )
+    with pytest.raises(TypeError):
+        ordered_hits("hits")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        ordered_hits(42)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        ordered_hits(["not a hit"])  # type: ignore[list-item]

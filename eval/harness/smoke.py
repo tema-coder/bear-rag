@@ -27,7 +27,11 @@ from uuid import UUID, uuid5
 from eval.config import EVAL_ROOT, EvalConfig, config_hash, make_run_id
 from eval.datasets.load import chunk_markdown, load_gold
 from eval.errors import EvalDataError, EvalRunError
-from eval.harness.composition import build_smoke_stack, make_smoke_settings
+from eval.harness.composition import (
+    EvalStack,
+    build_smoke_stack,
+    make_smoke_settings,
+)
 from eval.io.jsonl import read_jsonl, write_json, write_jsonl
 from eval.metrics import (
     CorpusChunk,
@@ -209,16 +213,46 @@ def _timings(timing: Any, question_id: str) -> dict[str, float]:
                 f"question {question_id!r}: negative timing {name}={value}"
             )
     total = values["total_ms"]
-    if total < max(
-        values["embedding_ms"],
-        values["sparse_ms"],
-        values["search_ms"],
-        values["rerank_ms"],
-    ):
+    components = (
+        values["embedding_ms"]
+        + values["sparse_ms"]
+        + values["search_ms"]
+        + values["rerank_ms"]
+    )
+    if total < components:
         raise EvalRunError(
-            f"question {question_id!r}: total_ms is smaller than a component"
+            f"question {question_id!r}: total_ms={total} is smaller than "
+            f"sum of components={components} (REQ-7)"
         )
     return values
+
+
+def _config_hash_inputs(stack: EvalStack) -> dict[str, str]:
+    """ENV-переопределения ``config_hash`` из **фактических** провайдеров.
+
+    Дефолтные ``Settings`` описывают Qwen-стек (``Qwen3-Embedding-0.6B``,
+    ``EMBEDDING_DIM=1024``), а smoke работает на stub-провайдерах с
+    размерностью 64. Хеш из дефолтов не был бы ключом кэша этого прогона
+    (REQ-11/ADR-009) и мог бы совпасть с реальным Qwen-прогоном в E3.
+    Поэтому значения берутся из :meth:`ModelInfo` собранного стека и
+    попадают в ``run.json`` как ``hash_inputs`` (проверяемо).
+
+    Raises:
+        EvalRunError: dense-провайдер не сообщает размерность.
+    """
+    dense = stack.embedding.info()
+    sparse = stack.sparse.info()
+    if dense.dimension is None:
+        raise EvalRunError(
+            "dense provider reports no dimension; config_hash is undefined"
+        )
+    return {
+        "EMBEDDING_MODEL_NAME": str(dense.model_name),
+        "EMBEDDING_DIM": str(int(dense.dimension)),
+        "EMBEDDING_REVISION": str(dense.revision or ""),
+        "SPARSE_MODEL_NAME": str(sparse.model_name),
+        "SPARSE_REVISION": str(sparse.revision or ""),
+    }
 
 
 def _hit_rows(
@@ -451,7 +485,10 @@ def run_smoke(
     metrics_ms = (time.perf_counter() - metrics_started) * 1000.0
 
     # --- 6. Артефакты -------------------------------------------------- #
-    config_digest = config_hash(cfg, chunker=chunker_name)
+    # Хеш — по фактическим провайдерам стека (stub/64), а не по дефолтным
+    # Qwen-настройкам: это ключ кэша индекса (REQ-11, ADR-009).
+    hash_inputs = _config_hash_inputs(stack)
+    config_digest = config_hash(cfg, hash_inputs, chunker=chunker_name)
     run_id = make_run_id(datetime.now(timezone.utc), config_digest)
     durations: dict[str, float] = {
         "chunking_ms": chunking_ms,
@@ -464,6 +501,7 @@ def run_smoke(
     run: dict[str, Any] = {
         "run_id": run_id,
         "config_hash": config_digest,
+        "hash_inputs": dict(hash_inputs),
         "cold": True,
         "seed": cfg.seed,
         "versions": versions(),

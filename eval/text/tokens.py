@@ -12,6 +12,16 @@
 
 Импорт ``tiktoken`` ленивый — внутри функции: ``import eval.text.tokens`` сам
 по себе не поднимает BPE-стек и не требует кэша кодировки.
+
+Покрытие текста (REQ-3 п.1, G-5) считается **не** по BPE-токенам:
+``unique_tokens`` возвращает нормализованные whitespace-токены
+(``normalize(text).split()``). Причина — BPE-границы чанков не совпадают с
+границами Markdown: первый токен вырезанного фрагмента кодируется без
+ведущего пробела и не совпадает с тем же словом в середине документа, из-за
+чего исправный чанкер давал ``text_coverage ≈ 0.973`` вместо ``1.0``.
+Whitespace-токены позиционно-независимы и устойчивы к overlap. ``tokenize``,
+``token_count`` и перцентили/overflow остаются на BPE: их значения сверяются
+с прод-``count_tokens`` и лимитом эмбеддера.
 """
 
 from __future__ import annotations
@@ -63,13 +73,24 @@ def tokenize(text: str) -> tuple[int, ...]:
     return _encode(normalize(text))
 
 
-def unique_tokens(text: str) -> frozenset[int]:
-    """Множество уникальных токенов нормализованного ``text``.
+def unique_tokens(text: str) -> frozenset[str]:
+    """Множество уникальных нормализованных слов ``text`` (REQ-3 п.1, G-5).
 
-    ``frozenset`` — иммутабельный результат, безопасен для set-операций
-    покрытия (REQ-3 п.1).
+    Токен покрытия — слово после :func:`eval.text.normalize.normalize`
+    (``normalize(text).split()``), а не BPE-токен: множество слов не зависит
+    от позиции фрагмента в документе и от overlap, поэтому ``text_coverage``
+    не занижается на границах чанков. ``frozenset`` — иммутабельный
+    результат, безопасен для set-операций покрытия.
+
+    Raises:
+        TypeError: ``text`` не строка.
     """
-    return frozenset(tokenize(text))
+    if not isinstance(text, str):
+        raise TypeError(f"unique_tokens() expects str; got {type(text).__name__}")
+    normalized = normalize(text)
+    if not normalized:
+        return frozenset()
+    return frozenset(normalized.split())
 
 
 def token_count(text: str) -> int:

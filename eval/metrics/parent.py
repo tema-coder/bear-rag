@@ -194,12 +194,20 @@ def parent_recall_at_k(
 
     ``multi_section``: два эталонных родителя, найден один → ``0.5``.
     Лишние (не эталонные) родители в выдаче не штрафуют: метрика — покрытие
-    эталона, а не точность списка родителей.
+    эталона, а не точность списка родителей. Покрытие проверяется предикатом
+    :meth:`GoldUnit.covers`: документная единица довольствуется любым чанком
+    документа (как ``is_relevant``/``N_rel``).
     """
     gold = _require_gold(gold)
     _, top = _ranked(hits, k)
     retrieved = {hit.unit for hit in top}
-    covered = sum(1 for unit in gold.units if unit in retrieved)
+    # Документная единица покрывает любой чанк документа (GoldUnit.covers) —
+    # тот же предикат, что у is_relevant/N_rel.
+    covered = sum(
+        1
+        for unit in gold.units
+        if any(unit.covers(own) for own in retrieved)
+    )
     return covered / len(gold.units)
 
 
@@ -213,7 +221,9 @@ def answer_containment_at_k(
 
     Проверка — пересечение двух условий:
 
-    1. хотя бы одна эталонная единица вопроса встречается среди единиц top-k;
+    1. эталонная единица вопроса извлечена в top-k: хит принадлежит ей по
+       :meth:`GoldUnit.covers` (документная единица покрывает любой чанк
+       документа);
     2. в тексте этой единицы (конкатенация её чанков) после
        :func:`eval.text.normalize.normalize` есть ``gold.answer_span``.
 
@@ -240,7 +250,7 @@ def answer_containment_at_k(
     _, top = _ranked(hits, k)
     retrieved = {hit.unit for hit in top}
     for unit in gold.units:
-        if unit not in retrieved:
+        if not any(unit.covers(own) for own in retrieved):
             continue
         if contains_normalized(texts.get(unit, ""), gold.answer_span):
             return 1.0

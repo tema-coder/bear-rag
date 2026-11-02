@@ -7,23 +7,23 @@
   кортеж :class:`~rag_parser.core.entities.Chunk` и лимит эмбеддера;
 * выход — :class:`IntegrityMetrics` (frozen dataclass) либо ``dict`` из
   :func:`aggregate_integrity` для будущего ``integrity.csv`` (E2);
-* входные объекты не мутируются: кортеж чанков копируется на создании
-  снимка, ``sorted`` в перцентилях создаёт новый список, ``metadata`` чанка
-  только читается (AGENTS.md п.7).
+* входные объекты не мутируются: :class:`IntegrityInput` хранит **глубокую
+  копию** чанков (текст и ``metadata``), ``sorted`` в перцентилях создаёт
+  новый список, ``metadata`` только читается (AGENTS.md п.7).
 
 Определения — ТЗ §2 REQ-3 и §2 «Определения метрик». Покрытие текста
-считается по **множествам** нормализованных BPE-токенов (G-5), поэтому
-перекрытие чанков (``overlap=50``) не даёт двойного счёта и не «добивает»
-потерянные токены.
-
-Важное свойство BPE-токенизации (влияет на фикстуры): первый токен строки
-кодируется без ведущего пробела и отличается от того же слова в середине
-текста. Поэтому текст чанка, вырезанный из середины документа, может дать
-«лишний» токен на границе — это не потеря и не дубль, а свойство кодека.
+считается по **множествам** нормализованных whitespace-токенов (G-5),
+поэтому перекрытие чанков (``overlap=50``) не даёт двойного счёта и не
+«добивает» потерянные слова. BPE здесь не используется: первый BPE-токен
+вырезанного чанка кодируется без ведущего пробела и ложно «терялся» на
+границе (``0.973`` вместо ``1.0`` на smoke). ``token_count``, перцентили
+``p50/p95`` и ``overflow_share`` остаются на BPE — их значения сверяются с
+прод-``count_tokens`` и лимитом эмбеддера.
 """
 
 from __future__ import annotations
 
+import copy
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -74,8 +74,10 @@ class IntegrityInput:
         embedding_max_tokens: лимит ``EMBEDDING_MAX_TOKENS`` для метрики
             переполнения (REQ-3 п.7).
 
-    ``__post_init__`` только проверяет типы и копирует ``chunks`` в кортеж;
-    исходная последовательность вызывающего не удерживается и не меняется.
+    ``__post_init__`` проверяет типы и сохраняет **глубокую копию** каждого
+    чанка: ``Chunk`` и его ``metadata`` изменяемы, поэтому последующая
+    мутация объекта вызывающим не должна менять результат метрик. Исходная
+    последовательность не удерживается и не меняется.
     """
 
     markdown: str
@@ -97,7 +99,11 @@ class IntegrityInput:
                     "chunks must contain rag_parser.core.entities.Chunk; "
                     f"got {type(chunk).__name__}"
                 )
-        object.__setattr__(self, "chunks", chunks)
+        # Глубокая копия: защищает от мутации chunk.text/metadata после
+        # создания снимка (Chunk — изменяемый dataclass).
+        object.__setattr__(
+            self, "chunks", tuple(copy.deepcopy(chunks))
+        )
         max_tokens = self.embedding_max_tokens
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int):
             raise TypeError(
@@ -298,14 +304,14 @@ def _token_counts(chunks: Sequence[Chunk]) -> tuple[int, ...]:
     return tuple(counts)
 
 
-def _union_unique_tokens(texts: Sequence[str]) -> frozenset[int]:
-    """Объединение множеств токенов нескольких текстов.
+def _union_unique_tokens(texts: Sequence[str]) -> frozenset[str]:
+    """Объединение множеств whitespace-токенов нескольких текстов.
 
     ``frozenset`` иммутабелен; накопление идёт в локальной переменной, входные
     тексты не меняются. Именно объединение **множеств** делает ``text_coverage``
-    устойчивым к перекрытию чанков (REQ-3 п.1).
+    устойчивым к перекрытию чанков (REQ-3 п.1, G-5).
     """
-    union: frozenset[int] = frozenset()
+    union: frozenset[str] = frozenset()
     for text in texts:
         union = union | unique_tokens(text)
     return union
@@ -334,6 +340,8 @@ def compute_integrity(source: IntegrityInput) -> IntegrityMetrics:
     chunk_texts = tuple(chunk.text for chunk in chunks)
 
     # 1. Покрытие текста: |unique(markdown) ∩ ∪unique(chunk)| / |unique(markdown)|.
+    # Токены — нормализованные слова (G-5), а не BPE: BPE-граница чанка
+    # давала ложную потерю первого слова.
     markdown_tokens = unique_tokens(source.markdown)
     if markdown_tokens:
         covered = markdown_tokens & _union_unique_tokens(chunk_texts)
@@ -343,20 +351,17 @@ def compute_integrity(source: IntegrityInput) -> IntegrityMetrics:
         text_coverage = 1.0
 
     # 2. Покрытие заголовков: текст заголовка входит в текст хотя бы одного чанка.
+    # Знаменатель — **все** ATX-заголовки (REQ-3 п.2): заголовок без
+    # буквенно-цифрового содержимого («# ---») нормализуется в пустую строку и
+    # не находится ни в одном чанке, поэтому считается непокрытым (0), а не
+    # исключается из знаменателя.
     headers = atx_headers(source.markdown)
-    # Заголовок без буквенно-цифрового содержимого («# ---») покрывать нечего:
-    # из знаменателя он исключается, иначе метрика падала бы на пустом тексте.
-    measurable_headers = tuple(header for header in headers if normalize(header))
     found_headers = sum(
         1
-        for header in measurable_headers
+        for header in headers
         if any(contains_normalized(text, header) for text in chunk_texts)
     )
-    header_coverage = (
-        1.0
-        if not measurable_headers
-        else _share(found_headers, len(measurable_headers))
-    )
+    header_coverage = _share(found_headers, len(headers)) if headers else 1.0
 
     # 3–4. parent_id: прозрачность маппера и диагностика G-2.
     parent_ids = tuple(_parent_id(chunk) for chunk in chunks)

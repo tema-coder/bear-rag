@@ -413,12 +413,25 @@ def test_parent_metrics_are_frozen_and_inputs_untouched() -> None:
         metrics.by_format["pdf"] = {}  # type: ignore[index]
 
 
-def test_parent_recall_zero_with_document_unit_gold_and_other_document_hit() -> None:
+def test_document_unit_gold_is_covered_by_section_hit() -> None:
+    """Документная единица покрывает любой чанк документа (M-2).
+
+    Единая семантика с ``is_relevant``/``N_rel``: хит секции ``h_1``
+    удовлетворяет золоту «документ целиком», а не только чанк ``parent_id=None``.
+    """
     index = _index()
     gold = GoldQuestion("q", DOC, (None,), SPAN)
     hits = (_hit("s0", "h_1"),)
-    # Хит принадлежит секции h_1, а не документной единице (docA, None).
-    assert parent_recall_at_k(hits, gold, 10) == 0.0
+    assert parent_recall_at_k(hits, gold, 10) == 1.0
     assert DOC_UNIT != H1
     texts = index.parent_texts((DOC_UNIT,))
-    assert answer_containment_at_k(hits, gold, 10, texts) == 0.0
+    assert answer_containment_at_k(hits, gold, 10, texts) == 1.0
+
+
+def test_parent_recall_zero_for_other_document_hit() -> None:
+    """Хит другого документа не покрывает документную единицу."""
+    index = _index()
+    gold = GoldQuestion("q", DOC, (None,), SPAN)
+    hits = (Hit("x", "other", "h_1", 1),)
+    assert parent_recall_at_k(hits, gold, 10) == 0.0
+    assert answer_containment_at_k(hits, gold, 10, index.parent_texts((DOC_UNIT,))) == 0.0

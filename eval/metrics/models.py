@@ -12,9 +12,17 @@ E3 конвертирует ``SearchHit``/payload точки в :class:`Hit` и
 Семантика эталона (ТЗ §2, ADR-008):
 
 * **эталонная единица** — пара ``(document_id, parent_id)``;
-* ``parent_id is None`` — весь документ, а не «документ без заголовков»;
+* ``parent_id is None`` — **весь документ**, а не «документ без заголовков»:
+  единица покрывает любой чанк документа (:meth:`GoldUnit.covers`);
 * :class:`GoldQuestion.units` — дедуплицированный кортеж единиц вопроса,
   порядок ``parent_ids`` сохраняется (важен для разбора ошибок).
+
+Семантика «документ целиком» применяется **везде**: релевантность хита
+(:func:`eval.metrics.retrieval.is_relevant`), знаменатель ``N_rel``
+(:meth:`CorpusIndex.n_relevant`) и ParentRecall
+(:func:`eval.metrics.parent.parent_recall_at_k`) используют один предикат
+:meth:`GoldUnit.covers`; иначе документная единица давала бы ``N_rel``
+больше числа реально релевантных чанков и занижала nDCG.
 
 ``rank`` хита — **1-based** позиция в выдаче: ``MRR = 1/rank`` из ТЗ
 определён только для положительного ранга. ``SearchResult.hits`` — кортеж,
@@ -110,6 +118,25 @@ class GoldUnit:
     def as_tuple(self) -> tuple[str, str | None]:
         """Пара для сериализации в отчёт/CSV."""
         return (self.document_id, self.parent_id)
+
+    def covers(self, other: "GoldUnit") -> bool:
+        """Покрывает ли эта единица ``other`` (ТЗ §2, REQ-8/REQ-9).
+
+        Документная единица ``(document_id, None)`` означает «весь документ»
+        и покрывает **любой** чанк этого документа, в том числе чанки секций.
+        Единица секции покрывает только чанки с тем же ``parent_id``.
+        Предикат общий для ``is_relevant``, ``N_rel`` и ParentRecall.
+
+        Raises:
+            TypeError: ``other`` не :class:`GoldUnit`.
+        """
+        if not isinstance(other, GoldUnit):
+            raise TypeError(
+                f"other must be GoldUnit; got {type(other).__name__}"
+            )
+        if self.document_id != other.document_id:
+            return False
+        return self.parent_id is None or self.parent_id == other.parent_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,12 +327,20 @@ class CorpusIndex:
             у всех его чанков есть заголовок: иначе ``N_rel`` и сборка
             родителя для вопроса «документ целиком» были бы нулевыми.
         unit_by_chunk: ``chunk_id`` → собственная единица чанка (по payload).
+            Карта согласована с ``chunks_by_unit``: каждый чанк, лежащий под
+            документной единицей, сохраняет свою секционную единицу.
 
     ``chunks_by_unit`` в задаче описан как ``Mapping[GoldUnit, int]``; для
     сборки родителя нужны тексты и порядок, поэтому значением является
     кортеж :class:`CorpusChunk`, а число чанков — ``len(...)`` /
     :meth:`chunk_count`. Обе карты обёрнуты в ``MappingProxyType``: снимок
     нельзя изменить после создания (AGENTS.md п.7).
+
+    ``N_rel`` считается не по ``chunks_by_unit``: документная единица
+    содержит все чанки документа (нужно для :meth:`parent_text`), а под
+    ``N_rel`` попадают **различные** чанки, чья собственная единица
+    покрыта эталоном. Иначе вопрос ``(doc, None)`` + секция ``(doc, h_1)``
+    учитывал бы чанки секции дважды.
 
     Порядок внутри единицы фиксирован при сборке, поэтому :func:`eval.metrics.
     parent.build_parent_text` не сортирует повторно и не зависит от порядка
@@ -347,6 +382,21 @@ class CorpusIndex:
                     f"got {type(unit).__name__}"
                 )
             unit_map[_require_id(chunk_id, "chunk_id")] = unit
+        # Инвариант согласованности карт: каждый чанк из chunks_by_unit обязан
+        # иметь собственную единицу в unit_by_chunk, и она должна совпадать с
+        # payload-единицей чанка. Без этого N_rel и is_relevant разошлись бы.
+        for unit, chunks in chunk_map.items():
+            for chunk in chunks:
+                own = unit_map.get(chunk.chunk_id)
+                if own is None:
+                    raise EvalDataError(
+                        f"chunk {chunk.chunk_id!r} is missing from unit_by_chunk"
+                    )
+                if own != chunk.unit:
+                    raise EvalDataError(
+                        f"chunk {chunk.chunk_id!r} unit {own.as_tuple()!r} "
+                        f"does not match payload unit {chunk.unit.as_tuple()!r}"
+                    )
         object.__setattr__(self, "chunks_by_unit", MappingProxyType(chunk_map))
         object.__setattr__(self, "unit_by_chunk", MappingProxyType(unit_map))
 
@@ -418,15 +468,39 @@ class CorpusIndex:
         return self.chunks_by_unit.get(unit, ())
 
     def chunk_count(self, unit: GoldUnit) -> int:
-        """Число чанков единицы в индексе (``N_rel`` для nDCG)."""
+        """Число чанков единицы в индексе для сборки родителя (REQ-9).
+
+        Для документной единицы это **все** чанки документа. Для ``N_rel``
+        используйте :meth:`n_relevant`: там документная единица не должна
+        дублировать чанки секций.
+        """
         return len(self.chunks_of(unit))
 
     def n_relevant(self, units: Iterable[GoldUnit]) -> int:
-        """Суммарное число чанков индекса в переданных эталонных единицах."""
-        total = 0
-        for unit in units:
-            total += self.chunk_count(unit)
-        return total
+        """``N_rel``: число различных чанков индекса, покрытых эталоном.
+
+        Считаются чанки, чья **собственная** единица
+        (:attr:`unit_by_chunk`) покрыта хотя бы одной единицей из ``units``
+        по :meth:`GoldUnit.covers`. Это ровно тот предикат, которым
+        :func:`eval.metrics.retrieval.is_relevant` проверяет хиты: документная
+        единица покрывает все свои чанки (включая секционные), а секция —
+        только свои. Пересечение единиц не даёт двойного счёта.
+
+        Raises:
+            TypeError: элемент ``units`` не :class:`GoldUnit`.
+        """
+        wanted = tuple(units)
+        for unit in wanted:
+            if not isinstance(unit, GoldUnit):
+                raise TypeError(
+                    "units must contain GoldUnit; "
+                    f"got {type(unit).__name__}"
+                )
+        return sum(
+            1
+            for own in self.unit_by_chunk.values()
+            if any(unit.covers(own) for unit in wanted)
+        )
 
     def parent_text(self, unit: GoldUnit) -> str:
         """Конкатенация всех чанков единицы через ``"\\n"`` (REQ-9)."""
