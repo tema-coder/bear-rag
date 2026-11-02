@@ -23,3 +23,39 @@ temp/
 input/
 output/
 rag_parser/output/
+
+# --- Локальная сборка OpenCode-агентов (не пушить) ---
+.opencode/
+.agents/
+skills-lock.json
+AGENTS.md
+.env
+.env.example
+
+# --- Рабочие артефакты агентского SDD-конвейера ---
+specs/
+docs/specs/
+docs/research/
+docs/ADR/
+docs/GLOSSARY.md
+docs/spec-template.md
+docs/security-reports/
+
+# --- Eval-харнесс: производные данные и результаты (B-E3) ---
+# В git остаются: manifest.json, integrity.csv, labels_profile.json, код и тесты.
+eval/datasets/local/extracted/
+eval/datasets/local/raw/
+eval/datasets/local/chunks/
+eval/datasets/local/labels_raw*/
+eval/datasets/local/labels_judged*/
+eval/datasets/local/labels_judge_report.jsonl
+eval/datasets/local/labels_rejected.jsonl
+eval/datasets/local/labels_audit.jsonl
+eval/datasets/local/failures.jsonl
+eval/datasets/local/integrity_summary.json
+# Решение владельца 2026-11-02: labels.jsonl содержит span из таблицы с ПДн
+# (синтетические данные) — в git не грузим, файл воспроизводится локально.
+eval/datasets/local/labels.jsonl
+eval/datasets/miracl/
+eval/results/
+eval/.cache/
