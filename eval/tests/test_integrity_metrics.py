@@ -640,7 +640,9 @@ def test_metrics_package_reexports_public_api() -> None:
 
     assert metrics_package.compute_integrity is compute_integrity
     assert metrics_package.IntegrityMetrics is IntegrityMetrics
-    assert set(metrics_package.__all__) == {
+    # Пакет реэкспортирует и метрики E1-T3 (retrieval/parent), поэтому
+    # проверяем вхождение публичного API integrity, а не точное равенство.
+    assert set(metrics_package.__all__) >= {
         "IntegrityInput",
         "IntegrityMetrics",
         "aggregate_integrity",
