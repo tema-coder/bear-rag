@@ -42,7 +42,7 @@ docs/spec-template.md
 docs/security-reports/
 
 # --- Eval-харнесс: производные данные и результаты (B-E3) ---
-# В git остаются: manifest.json, integrity.csv, labels_profile.json, код и тесты.
+# В git остаются: manifest.json, labels_profile.json, код и тесты.
 eval/datasets/local/extracted/
 eval/datasets/local/raw/
 eval/datasets/local/chunks/
@@ -52,6 +52,7 @@ eval/datasets/local/labels_judge_report.jsonl
 eval/datasets/local/labels_rejected.jsonl
 eval/datasets/local/labels_audit.jsonl
 eval/datasets/local/failures.jsonl
+eval/datasets/local/integrity.csv
 eval/datasets/local/integrity_summary.json
 # Решение владельца 2026-11-02: labels.jsonl содержит span из таблицы с ПДн
 # (синтетические данные) — в git не грузим, файл воспроизводится локально.
