@@ -1,8 +1,9 @@
-"""CLI харнесса: ``smoke``, ``manifest`` и ``extract`` (REQ-1, REQ-2, REQ-15).
+"""CLI харнесса: ``smoke``, ``manifest``, ``extract`` и ``chunk``
+(REQ-1, REQ-2, REQ-3, REQ-15).
 
-Модуль лёгкий: тяжёлый smoke-контур, обход корпуса и парсеры импортируются
-только в обработчике команды, поэтому ``python -m eval.cli --help`` не
-поднимает провайдеров и не читает ``input/``.
+Модуль лёгкий: тяжёлый smoke-контур, обход корпуса, парсеры и чанкер
+импортируются только в обработчике команды, поэтому
+``python -m eval.cli --help`` не поднимает провайдеров и не читает ``input/``.
 Коды возврата: ``0`` — прогон завершён (даже с ошибками документов, REQ-16),
 ``2`` — ошибка прогона/аргументов.
 
@@ -11,6 +12,8 @@
     python -m eval.cli manifest --input input --out eval/datasets/local/manifest.json
     python -m eval.cli extract --manifest eval/datasets/local/manifest.json \\
         --out eval/datasets/local [--force] [--only <document_id>]
+    python -m eval.cli chunk --manifest eval/datasets/local/manifest.json \\
+        --out eval/datasets/local [--force] [--chunkers recursive,token]
 """
 
 from __future__ import annotations
@@ -111,6 +114,40 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="интерпретатор PDF-воркера (default: EVAL_PDF_PYTHON или rag_parser/.venv/bin/python)",
     )
+
+    chunk = subparsers.add_parser(
+        "chunk",
+        help="чанкинг корпуса (recursive/token) и отчёт целостности",
+    )
+    chunk.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="manifest.json (default: eval/datasets/local/manifest.json)",
+    )
+    chunk.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="каталог артефактов chunks/ + integrity (default: eval/datasets/local)",
+    )
+    chunk.add_argument(
+        "--force",
+        action="store_true",
+        help="пересчитать чанки, даже если sha256 и параметры совпадают",
+    )
+    chunk.add_argument(
+        "--chunkers",
+        default="recursive,token",
+        metavar="LIST",
+        help="конфиги чанкинга через запятую (default: recursive,token)",
+    )
+    chunk.add_argument(
+        "--embedding-max-tokens",
+        type=int,
+        default=8192,
+        help="лимит эмбеддера для overflow_share (default: 8192)",
+    )
     return parser
 
 
@@ -188,6 +225,52 @@ def _run_extract(
     return EXIT_OK
 
 
+def _run_chunk(
+    manifest_path: Path | None,
+    out: Path | None,
+    *,
+    force: bool,
+    chunkers: str,
+    embedding_max_tokens: int,
+) -> int:
+    """Чанкует корпус и собирает отчёт целостности; код 0 при ошибках документов."""
+    from eval.datasets.chunk import chunk_corpus
+    from eval.datasets.integrity import build_integrity_report
+    from eval.io.jsonl import read_json
+
+    manifest_target = (
+        Path(manifest_path) if manifest_path is not None else _default_manifest_path()
+    )
+    target = Path(out) if out is not None else _default_datasets_dir()
+    manifest = read_json(manifest_target)
+    names = tuple(part.strip() for part in chunkers.split(",") if part.strip())
+    summary = chunk_corpus(
+        target / "extracted",
+        manifest,
+        target,
+        chunkers=names,
+        force=force,
+    )
+    integrity = build_integrity_report(
+        target / "extracted",
+        target,
+        manifest,
+        chunkers=names,
+        embedding_max_tokens=embedding_max_tokens,
+    )
+    totals = ", ".join(
+        f"{name}={count}" for name, count in summary["chunks_total"].items()
+    )
+    print(
+        "eval chunk ok: "
+        f"ok={summary['ok']} failed={summary['failed']} "
+        f"skipped={summary['skipped']} warm={summary['warm_skipped']} "
+        f"chunks[{totals}] rows={integrity['rows_total']} "
+        f"duration_ms={summary['duration_ms']} → {target}"
+    )
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Точка входа CLI; возвращает код процесса (0/2)."""
     args = _parser().parse_args(argv)
@@ -204,6 +287,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 only=args.only,
                 corpus=args.corpus,
                 pdf_python=args.pdf_python,
+            )
+        if args.command == "chunk":
+            return _run_chunk(
+                args.manifest,
+                args.out,
+                force=args.force,
+                chunkers=args.chunkers,
+                embedding_max_tokens=args.embedding_max_tokens,
             )
     except Exception as exc:  # граница CLI: любой сбой прогона → код 2
         print(
