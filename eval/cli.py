@@ -1,13 +1,16 @@
-"""CLI харнесса: ``smoke`` и ``manifest`` (REQ-1, REQ-15).
+"""CLI харнесса: ``smoke``, ``manifest`` и ``extract`` (REQ-1, REQ-2, REQ-15).
 
-Модуль лёгкий: тяжёлый smoke-контур и обход корпуса импортируются только в
-обработчике команды, поэтому ``python -m eval.cli --help`` не поднимает
-провайдеров и не читает ``input/``.
-Коды возврата: ``0`` — успех, ``2`` — ошибка прогона/аргументов.
+Модуль лёгкий: тяжёлый smoke-контур, обход корпуса и парсеры импортируются
+только в обработчике команды, поэтому ``python -m eval.cli --help`` не
+поднимает провайдеров и не читает ``input/``.
+Коды возврата: ``0`` — прогон завершён (даже с ошибками документов, REQ-16),
+``2`` — ошибка прогона/аргументов.
 
-Пример::
+Примеры::
 
     python -m eval.cli manifest --input input --out eval/datasets/local/manifest.json
+    python -m eval.cli extract --manifest eval/datasets/local/manifest.json \\
+        --out eval/datasets/local [--force] [--only <document_id>]
 """
 
 from __future__ import annotations
@@ -28,6 +31,13 @@ def _default_manifest_path() -> Path:
     from eval.config import EVAL_ROOT
 
     return EVAL_ROOT / "datasets" / "local" / "manifest.json"
+
+
+def _default_datasets_dir() -> Path:
+    """Каталог артефактов корпуса по умолчанию: ``eval/datasets/local``."""
+    from eval.config import EVAL_ROOT
+
+    return EVAL_ROOT / "datasets" / "local"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -60,6 +70,47 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="куда писать manifest.json (default: eval/datasets/local/manifest.json)",
     )
+
+    extract = subparsers.add_parser(
+        "extract",
+        help="извлечение Markdown/дерева корпуса (dedoc + PDF subprocess)",
+    )
+    extract.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="manifest.json (default: eval/datasets/local/manifest.json)",
+    )
+    extract.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="каталог артефактов extracted/ и failures.jsonl (default: eval/datasets/local)",
+    )
+    extract.add_argument(
+        "--force",
+        action="store_true",
+        help="перепарсить документы, даже если meta.status == ok",
+    )
+    extract.add_argument(
+        "--only",
+        action="append",
+        default=None,
+        metavar="DOCUMENT_ID",
+        help="только указанные document_id (можно повторять или через запятую)",
+    )
+    extract.add_argument(
+        "--corpus",
+        type=Path,
+        default=None,
+        help="корень корпуса (default: manifest.corpus_root относительно корня репозитория)",
+    )
+    extract.add_argument(
+        "--pdf-python",
+        type=Path,
+        default=None,
+        help="интерпретатор PDF-воркера (default: EVAL_PDF_PYTHON или rag_parser/.venv/bin/python)",
+    )
     return parser
 
 
@@ -89,6 +140,54 @@ def _run_manifest(input_root: Path, out: Path | None) -> int:
     return EXIT_OK
 
 
+def _parse_only(values: list[str] | None) -> set[str] | None:
+    """Собирает ``--only`` (повторы и значения через запятую) в множество."""
+    if not values:
+        return None
+    selected: set[str] = set()
+    for value in values:
+        for part in value.split(","):
+            item = part.strip()
+            if item:
+                selected.add(item)
+    return selected or None
+
+
+def _run_extract(
+    manifest_path: Path | None,
+    out: Path | None,
+    *,
+    force: bool,
+    only: list[str] | None,
+    corpus: Path | None,
+    pdf_python: Path | None,
+) -> int:
+    """Извлекает корпус; код 0 даже при ошибках отдельных документов (REQ-16)."""
+    from eval.datasets.extract import extract_corpus
+    from eval.io.jsonl import read_json
+
+    manifest_target = (
+        Path(manifest_path) if manifest_path is not None else _default_manifest_path()
+    )
+    target = Path(out) if out is not None else _default_datasets_dir()
+    manifest = read_json(manifest_target)
+    summary = extract_corpus(
+        manifest,
+        target,
+        force=force,
+        only=_parse_only(only),
+        corpus_root=corpus,
+        pdf_python=pdf_python,
+    )
+    print(
+        "eval extract ok: "
+        f"ok={summary['ok']} failed={summary['failed']} "
+        f"skipped={summary['skipped']} warm={summary['warm_skipped']} "
+        f"duration_ms={summary['duration_ms']} → {target}"
+    )
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Точка входа CLI; возвращает код процесса (0/2)."""
     args = _parser().parse_args(argv)
@@ -97,6 +196,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_smoke(args.out)
         if args.command == "manifest":
             return _run_manifest(args.input, args.out)
+        if args.command == "extract":
+            return _run_extract(
+                args.manifest,
+                args.out,
+                force=args.force,
+                only=args.only,
+                corpus=args.corpus,
+                pdf_python=args.pdf_python,
+            )
     except Exception as exc:  # граница CLI: любой сбой прогона → код 2
         print(
             f"eval {args.command} failed: {type(exc).__name__}: {exc}",
