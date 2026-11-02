@@ -38,6 +38,12 @@ E2-T2/E2-T3: ``extracted/<document_id>.meta.json`` и
 ``multi_section→text``). Всё непокрытое попадает в ``degraded_reasons``,
 лишние строки — в отказы с причиной ``type_distribution``.
 
+Профиль ``table_only_document`` (B-E8) применяется к документу, у которого
+**все** чанки табличные, и приоритетнее обычных подстановок: эффективная цель
+— ``{text: 0, table: TARGET_PER_DOCUMENT, multi_section: 0}``, в
+``degraded_reasons`` пишется ``table_only_document: <document_id>`` вместо
+``type_substitution``/``type_deficit`` этого документа.
+
 ``strict=True`` (по умолчанию) требует ровно
 ``TARGET_PER_DOCUMENT × ok_documents`` принятых строк, отсутствия отказов и
 совпадения распределения; нарушение — :attr:`ValidationReport.strict_ok`
@@ -281,6 +287,18 @@ def _has_table(doc: _DocChunks) -> bool:
     return any(record.get("block_type") == "table" for record in doc.chunks)
 
 
+def _is_table_only(doc: _DocChunks) -> bool:
+    """Все ли чанки документа табличные (профиль ``table_only_document``).
+
+    Пустой документ профилем не считается: отсутствие чанков уже обработано
+    отказом ``chunks_missing``. Чанк без ``block_type`` также ломает профиль —
+    доказать «только таблицы» нельзя.
+    """
+    return bool(doc.chunks) and all(
+        record.get("block_type") == "table" for record in doc.chunks
+    )
+
+
 def _section_parents(doc: _DocChunks) -> frozenset[str]:
     """Родительские секции документа (без документной единицы ``doc_<id>``)."""
     document_unit = f"{_DOC_PARENT_PREFIX}{doc.document_id}"
@@ -473,6 +491,11 @@ def validate_labels(
     (= ``meta["markdown_sha256"]``): одинаковый Markdown (RISK-13) допускает
     похожие вопросы, такие пары учитываются в
     :attr:`ValidationReport.skipped_cross_group_pairs`.
+
+    Документ, у которого **все** чанки табличные, получает профиль
+    ``table_only_document`` (B-E8): цель распределения —
+    ``target_per_document`` вопросов ``table`` без ``text``/``multi_section``;
+    обычные подстановки для него не применяются.
 
     Args:
         labels: :class:`Label` или сырые строки ``labels.jsonl``. Вход не
@@ -762,20 +785,32 @@ def validate_labels(
             )
 
         doc_chunks = chunks_for(document_id)
-        effective = dict(TARGET_TYPE_DISTRIBUTION)
-        if doc_chunks is not None and not _has_table(doc_chunks):
-            effective["table"] = 0
-            effective["text"] += 1
-            degraded.append(
-                f"type_substitution: {document_id}: table->text (no table chunks)"
-            )
-        if doc_chunks is not None and len(_section_parents(doc_chunks)) < 2:
-            effective["multi_section"] = 0
-            effective["text"] += 1
-            degraded.append(
-                f"type_substitution: {document_id}: multi_section->text "
-                "(fewer than 2 parent sections)"
-            )
+        table_only = doc_chunks is not None and _is_table_only(doc_chunks)
+        if table_only:
+            # B-E8: табличный документ без прозы — 5 вопросов типа ``table``.
+            # Профиль приоритетнее обычных подстановок ``table→text`` и
+            # ``multi_section→text``: они дали бы невыполнимую цель.
+            effective: dict[str, int] = {
+                question_type: 0 for question_type in QUESTION_TYPES
+            }
+            effective["table"] = target_per_document
+            degraded.append(f"table_only_document: {document_id}")
+        else:
+            effective = dict(TARGET_TYPE_DISTRIBUTION)
+            if doc_chunks is not None and not _has_table(doc_chunks):
+                effective["table"] = 0
+                effective["text"] += 1
+                degraded.append(
+                    f"type_substitution: {document_id}: table->text "
+                    "(no table chunks)"
+                )
+            if doc_chunks is not None and len(_section_parents(doc_chunks)) < 2:
+                effective["multi_section"] = 0
+                effective["text"] += 1
+                degraded.append(
+                    f"type_substitution: {document_id}: multi_section->text "
+                    "(fewer than 2 parent sections)"
+                )
 
         kept: list[tuple[Label, frozenset[str]]] = []
         for question_type in QUESTION_TYPES:
@@ -796,7 +831,9 @@ def validate_labels(
                     for label, _ in group[allowed:]
                 )
                 group = group[:allowed]
-            elif len(group) < allowed:
+            elif len(group) < allowed and not table_only:
+                # Недобор профильного ``table`` уже выражен ``doc_underrun``
+                # (B-E8: degraded_reasons ровно ``table_only_document``).
                 degraded.append(
                     f"type_deficit: {document_id}: {question_type} expected "
                     f"{allowed} got {len(group)}"

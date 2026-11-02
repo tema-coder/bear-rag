@@ -178,6 +178,106 @@ def _chunks_b() -> list[dict]:
     ]
 
 
+#: B-E8: табличный документ без прозы — все чанки ``block_type == "table"``.
+DOC_T = "doc-t"
+
+TABLE_ROWS = (
+    "Заявка сто один: ноутбук, три штуки, отдел снабжения.",
+    "Заявка сто два: монитор диагональю двадцать семь дюймов "
+    "для отдела аналитики.",
+    "Заявка сто три: принтер лазерный, одна штука, для бухгалтерии.",
+    "Заявка сто четыре: кресло офисное, шесть штук, для отдела кадров.",
+    "Заявка сто пять: коммутатор сетевой, две штуки, для серверной комнаты.",
+)
+
+MARKDOWN_T = "# Реестр заявок\n\n" + "\n".join(TABLE_ROWS) + "\n"
+SHA_T = _sha256(MARKDOWN_T)
+
+
+def _chunks_table_only() -> list[dict]:
+    """Пять табличных чанков с одним родителем — прозы в документе нет."""
+    return [
+        _chunk(
+            number,
+            text=text,
+            parent_id="tbl_1",
+            chunk_order=number,
+            block_type="table",
+        )
+        for number, text in enumerate(TABLE_ROWS)
+    ]
+
+
+def _table_only_labels(count: int = 5) -> tuple[Label, ...]:
+    """Вопросы типа ``table`` по значениям ячеек табличного документа."""
+    questions = (
+        (
+            "Какую вычислительную технику запросил отдел снабжения "
+            "по первой заявке?",
+            "ноутбук, три штуки, отдел снабжения",
+        ),
+        (
+            "Какое оборудование предназначено для сотрудников "
+            "аналитического подразделения?",
+            "монитор диагональю двадцать семь дюймов",
+        ),
+        (
+            "Что требуется финансовой службе согласно третьей заявке?",
+            "принтер лазерный, одна штука",
+        ),
+        (
+            "Сколько посадочных мест нужно оборудовать для сотрудников "
+            "управления персоналом?",
+            "кресло офисное, шесть штук",
+        ),
+        (
+            "Какое устройство нужно смонтировать в помещении "
+            "с оборудованием?",
+            "коммутатор сетевой, две штуки",
+        ),
+    )
+    return tuple(
+        _label(
+            f"q-t{number}",
+            DOC_T,
+            ("tbl_1",),
+            question,
+            answer_span,
+            "table",
+            SHA_T,
+        )
+        for number, (question, answer_span) in enumerate(
+            questions[:count], start=1
+        )
+    )
+
+
+def _build_table_only_dataset(tmp_path: Path) -> tuple[Path, dict]:
+    """Корпус из одного ``ok``-документа, где все чанки табличные."""
+    out = tmp_path / "table-only"
+    _write_document(
+        out,
+        document_id=DOC_T,
+        markdown=MARKDOWN_T,
+        source_sha256="c" * 64,
+        chunks=_chunks_table_only(),
+    )
+    manifest = {
+        "schema_version": 1,
+        "documents": [
+            {
+                "document_id": DOC_T,
+                "path": "t.md",
+                "format": "md",
+                "sha256": "3" * 64,
+                "size_bytes": len(MARKDOWN_T),
+                "parser_route": "dedoc",
+            }
+        ],
+    }
+    return out, manifest
+
+
 def _write_json(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -533,6 +633,84 @@ def test_type_substitutions_without_tables_and_sections(tmp_path: Path) -> None:
         if label.document_id == DOC_B
     ]
     assert doc_b_types == ["text"] * 5
+
+
+# ---------------------------------------------------------------------------
+# B-E8: профиль table_only_document
+# ---------------------------------------------------------------------------
+
+
+def test_table_only_document_accepts_five_table_questions(
+    tmp_path: Path,
+) -> None:
+    out, manifest = _build_table_only_dataset(tmp_path)
+    report, _ = _validate(_table_only_labels(), out, manifest)
+
+    assert report.rows == 5
+    assert report.rejected == ()
+    assert report.ok_documents == 1
+    assert report.expected_total == 5
+    assert report.strict_ok is True
+    assert report.distribution_ok is True
+    assert all(label.question_type == "table" for label in report.accepted)
+    assert f"table_only_document: {DOC_T}" in report.degraded_reasons
+    # Профиль приоритетнее обычных подстановок: для документа их нет.
+    assert not any(
+        reason.startswith(("type_substitution:", "type_deficit:"))
+        and DOC_T in reason
+        for reason in report.degraded_reasons
+    )
+
+
+def test_table_only_document_without_five_questions_reports_underrun(
+    tmp_path: Path,
+) -> None:
+    out, manifest = _build_table_only_dataset(tmp_path)
+    report, _ = _validate(_table_only_labels(count=4), out, manifest)
+
+    assert report.rows == 4
+    assert report.rejected == ()
+    assert any(
+        reason.startswith(f"doc_underrun: {DOC_T} has 4 of 5")
+        for reason in report.degraded_reasons
+    )
+    assert f"table_only_document: {DOC_T}" in report.degraded_reasons
+    assert report.strict_ok is False
+
+
+def test_table_only_document_is_permissive_safe(tmp_path: Path) -> None:
+    out, manifest = _build_table_only_dataset(tmp_path)
+    report, _ = _validate(
+        _table_only_labels(count=4), out, manifest, strict=False
+    )
+
+    assert report.strict is False
+    assert report.strict_ok is False
+    assert report.rows == 4
+    assert f"table_only_document: {DOC_T}" in report.degraded_reasons
+
+
+def test_mixed_table_and_text_chunks_keep_three_one_one(
+    tmp_path: Path,
+) -> None:
+    """Регресс: таблица + проза — прежняя цель 3/1/1, без профиля."""
+    out, manifest, labels = _build_dataset(tmp_path)
+    report, _ = _validate(labels, out, manifest)
+
+    doc_a_types = [
+        label.question_type
+        for label in report.accepted
+        if label.document_id == DOC_A
+    ]
+    assert doc_a_types.count("text") == 3
+    assert doc_a_types.count("table") == 1
+    assert doc_a_types.count("multi_section") == 1
+    assert not any(
+        reason.startswith("table_only_document:") and DOC_A in reason
+        for reason in report.degraded_reasons
+    )
+    assert report.rows == 10
+    assert report.strict_ok is True
 
 
 def test_parent_none_uses_all_document_chunks_by_sequence(tmp_path: Path) -> None:
