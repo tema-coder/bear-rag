@@ -24,6 +24,12 @@ from eval.store.collection import (
     verify_eval_collection,
 )
 from eval.store.index import IndexRun, index_corpus, load_chunks
+from eval.store.isolation import (
+    RAG_DEV_COLLECTION,
+    collection_counts,
+    collection_point_count,
+    rag_dev_count,
+)
 from eval.store.stack import build_eval_stack
 
 __all__ = [
@@ -32,10 +38,13 @@ __all__ = [
     "EVAL_PREFIX",
     "HNSW_EF_CONSTRUCT",
     "HNSW_M",
+    "RAG_DEV_COLLECTION",
     "CollectionActuals",
     "IndexRun",
     "build_eval_client",
     "build_eval_stack",
+    "collection_counts",
+    "collection_point_count",
     "create_eval_collection",
     "delete_eval_collections",
     "ensure_eval_collection",
@@ -45,6 +54,7 @@ __all__ = [
     "is_local_client",
     "load_chunks",
     "qdrant_call",
+    "rag_dev_count",
     "read_collection_actuals",
     "require_eval_name",
     "verify_eval_collection",

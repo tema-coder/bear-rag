@@ -27,7 +27,8 @@ REQ-11, REQ-15, REQ-24, REQ-26).
     python -m eval.cli collection verify --chunker recursive
     python -m eval.cli collection delete --chunker recursive | --all
     python -m eval.cli index --chunker recursive [--rebuild-index] [--cleanup]
-    python -m eval.cli run --chunker recursive [--modes hybrid,dense_only] [--limit N]
+    python -m eval.cli run --chunker recursive [--modes hybrid,dense_only] [--limit N] \\
+        [--compare-run <run_id>] [--cleanup]
     python -m eval.cli parent-eval --run-id <run_id>
     python -m eval.cli report --run-id <run_id>
 """
@@ -403,6 +404,19 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="каталог результатов eval/results (default: eval/results)",
+    )
+    run.add_argument(
+        "--compare-run",
+        default=None,
+        metavar="RUN_ID_OR_PATH",
+        help="run_id/путь run.json предыдущего прогона для reproducibility "
+        "(AC-10); без флага поле не пишется",
+    )
+    run.add_argument(
+        "--cleanup",
+        action="store_true",
+        help="удалить только каноничную rag_eval_<64 hex> после записи run.json "
+        "(rag_dev и неканоничные имена не трогаются)",
     )
 
     parent_eval = subparsers.add_parser(
@@ -929,6 +943,8 @@ def _run_retrieval(
     manifest: Path | None,
     datasets: Path | None,
     out: Path | None,
+    compare_run: str | None = None,
+    cleanup: bool = False,
 ) -> int:
     """Retrieval-прогон hybrid/dense-only по эталонам (E3-T3)."""
     from dataclasses import replace as dataclass_replace
@@ -975,6 +991,17 @@ def _run_retrieval(
     if not collection:
         raise EvalDataError("index run.json is missing 'collection_name'")
 
+    previous_run: Mapping[str, Any] | None = None
+    if compare_run:
+        candidate = Path(compare_run)
+        if candidate.is_dir():
+            candidate = candidate / "run.json"
+        if not candidate.is_file():
+            candidate = config.paths.results / compare_run / "run.json"
+        previous_run = read_json(candidate)
+        if not isinstance(previous_run, Mapping):
+            raise EvalDataError("compare run.json must be an object")
+
     settings = _settings().model_copy(update={"RRF_K": int(config.rrf_k)})
     client = build_eval_client(settings)
     stack = build_eval_stack(
@@ -999,6 +1026,9 @@ def _run_retrieval(
         results_dir=config.paths.results,
         collection=collection,
         limit=limit,
+        client=client,
+        cleanup=cleanup,
+        previous_run=previous_run,
     )
 
     parts: list[str] = []
@@ -1021,6 +1051,34 @@ def _run_retrieval(
         + " | ".join(parts)
         + f" → {result.out_dir}"
     )
+    isolation = result.run.get("isolation") or {}
+    if isinstance(isolation, Mapping) and isolation:
+        print(
+            "eval run isolation: "
+            f"rag_dev={isolation.get('rag_dev_points_before')}"
+            f"→{isolation.get('rag_dev_points_after')} "
+            f"collection={isolation.get('collection_points_before')}"
+            f"→{isolation.get('collection_points_after')} "
+            f"other_unchanged={isolation.get('other_collections_unchanged')}"
+        )
+    reproducibility = result.run.get("reproducibility") or {}
+    if isinstance(reproducibility, Mapping) and reproducibility:
+        print(
+            "eval run reproducibility: "
+            f"drift_pp={reproducibility.get('metric_drift_pp')} "
+            f"stub_bitwise_equal={reproducibility.get('stub_bitwise_equal')} "
+            f"within_tolerance={reproducibility.get('within_tolerance')}"
+        )
+    cleanup_post = result.run.get("cleanup_post_check") or {}
+    if isinstance(cleanup_post, Mapping) and cleanup_post:
+        print(
+            "eval run cleanup: "
+            f"deleted={cleanup_post.get('deleted')} "
+            f"collection_exists_after="
+            f"{cleanup_post.get('collection_exists_after')} "
+            f"rag_dev_after="
+            f"{cleanup_post.get('rag_dev_points_after_cleanup')}"
+        )
     return EXIT_OK
 
 
@@ -1274,6 +1332,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 manifest=args.manifest,
                 datasets=args.datasets,
                 out=args.out,
+                compare_run=args.compare_run,
+                cleanup=args.cleanup,
             )
         if args.command == "parent-eval":
             return _run_parent_eval(

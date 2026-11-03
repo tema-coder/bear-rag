@@ -379,7 +379,7 @@ def test_report_has_all_sections_and_numbers_match_run_json() -> None:
         assert f"## {section}" in report
     assert "### Окружение/конфиг" in report
     assert f"| config_hash | {run['config_hash']} |" in report
-    assert "| hnsw_ef | н/д |" in report
+    assert "| hnsw_ef | null |" in report
     assert "| embedding_device | cuda |" in report
     assert "| cold | да |" in report
     assert f"{run['peak_rss_mb']:.2f}" in report

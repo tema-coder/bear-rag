@@ -51,6 +51,7 @@ from eval.store.collection import (
     require_eval_name,
     verify_eval_collection,
 )
+from eval.store.isolation import RAG_DEV_COLLECTION, collection_counts
 from rag_parser.core.entities import Chunk
 from rag_parser.core.errors import ConfigurationError
 
@@ -436,6 +437,8 @@ def _build_run(
     actual: CollectionActuals,
     stack: EvalStack,
     session_id: str,
+    cleanup: bool,
+    isolation: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Собирает ``run.json`` прогона индексации (REQ-14, E3-T2 §5)."""
     dense = stack.embedding.info()
@@ -474,7 +477,11 @@ def _build_run(
         "embedding_dim": int(dimension or settings.EMBEDDING_DIM),
         "peak_rss_mb": peak_rss_mb(),
         "hnsw_ef": actual.hnsw_ef,
+        "ef_construct": actual.ef_construct,
+        "hnsw_ef_source": "server default",
         "effective_ef": actual.effective_ef,
+        "cleanup": bool(cleanup),
+        "isolation": dict(isolation),
         "session_id": session_id,
         "tenant_id": str(settings.DEFAULT_TENANT_ID),
         "space_id": str(settings.DEFAULT_SPACE_ID),
@@ -550,6 +557,9 @@ def index_corpus(
     effective_run_id = run_id or make_run_id(
         datetime.now(timezone.utc), config_digest
     )
+
+    # --- 0. Снимок изоляции до любых мутаций (AC-8) ------------------- #
+    counts_before = collection_counts(client)
 
     # --- 1. Загрузка чанков и сбор ожидаемого числа точек ------------- #
     loaded: list[tuple[Mapping[str, Any], tuple[Chunk, ...]]] = []
@@ -660,6 +670,32 @@ def index_corpus(
             )
 
     # --- 3. failures.jsonl (дополнение) и run.json -------------------- #
+    counts_after = collection_counts(client)
+    isolation = {
+        "rag_dev_points_before": counts_before.get(RAG_DEV_COLLECTION),
+        "rag_dev_points_after": counts_after.get(RAG_DEV_COLLECTION),
+        "rag_dev_unchanged": counts_before.get(RAG_DEV_COLLECTION)
+        == counts_after.get(RAG_DEV_COLLECTION),
+        "collection_points_before": counts_before.get(collection),
+        "collection_points_after": counts_after.get(collection),
+        "collections_before": counts_before,
+        "collections_after": counts_after,
+        "other_collections_unchanged": {
+            name: count
+            for name, count in counts_before.items()
+            if name != collection
+        }
+        == {
+            name: count
+            for name, count in counts_after.items()
+            if name != collection
+        },
+        "scope": {
+            "session_id": session_id,
+            "tenant_id": tenant_id,
+            "space_id": space_id,
+        },
+    }
     try:
         existing_failures = read_jsonl(failures_path)
     except EvalDataError:
@@ -687,14 +723,36 @@ def index_corpus(
         actual=actual,
         stack=stack,
         session_id=session_id,
+        cleanup=cleanup,
+        isolation=isolation,
     )
     out_dir = Path(results_dir) / effective_run_id
     out_dir.mkdir(parents=True, exist_ok=True)
     write_json(out_dir / "run.json", run)
 
     if cleanup:
-        # Только после успешной записи run.json (E3-T2 §6).
-        delete_eval_collections(client, name=collection)
+        # Только после успешной записи run.json (E3-T2 §6). Удаляется
+        # исключительно каноничное имя коллекции (REQ-24, AC-8).
+        deleted = delete_eval_collections(client, name=collection)
+        exists_after = qdrant_call(
+            "collection_exists",
+            lambda: client.collection_exists(collection),
+            local=local,
+        )
+        run = {
+            **run,
+            "cleanup_post_check": {
+                "requested": True,
+                "deleted": deleted,
+                "collection_exists_after": bool(exists_after),
+                "rag_dev_points_after_cleanup": collection_counts(
+                    client, names=(RAG_DEV_COLLECTION,)
+                ).get(RAG_DEV_COLLECTION),
+            },
+        }
+        # Артефакт перезаписывается после cleanup: каталог прогона не удаляется
+        # (ограничение E3-T5), а пост-проверка остаётся аудируемой.
+        write_json(out_dir / "run.json", run)
 
     return IndexRun(
         run_id=effective_run_id,

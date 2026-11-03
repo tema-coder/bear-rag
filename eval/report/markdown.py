@@ -71,10 +71,16 @@ def _versions_table(run: Mapping[str, Any]) -> list[str]:
 
 def _environment_config(run: Mapping[str, Any]) -> list[str]:
     """Блок «Окружение/конфиг»: параметры прогона и устройства (E3-T4)."""
+    collection = run.get("collection") or {}
+    ef_construct = run.get("ef_construct")
+    if ef_construct is None and isinstance(collection, Mapping):
+        ef_construct = collection.get("ef_construct")
     fields = (
         "config_hash",
         "collection_name",
         "hnsw_ef",
+        "ef_construct",
+        "hnsw_ef_source",
         "effective_ef",
         "embedding_device",
         "embedding_dtype",
@@ -91,7 +97,17 @@ def _environment_config(run: Mapping[str, Any]) -> list[str]:
         "|---|---|",
     ]
     for name in fields:
-        lines.append(f"| {name} | {_number(run.get(name))} |")
+        value = ef_construct if name == "ef_construct" else run.get(name)
+        if name == "hnsw_ef" and value is None:
+            # В отчёте фиксируем именно null: search-time параметр не хранится
+            # в конфиге коллекции (research-E3-T1 §3 п.8).
+            lines.append(f"| {name} | null |")
+            continue
+        lines.append(f"| {name} | {_number(value)} |")
+    lines.append(
+        "| hnsw_ef (примечание) | server default: search-time параметр не "
+        "передаётся; effective_ef = max(ef_construct, prefetch) |"
+    )
     versions = run.get("versions") or {}
     if isinstance(versions, Mapping) and versions:
         rendered = ", ".join(
