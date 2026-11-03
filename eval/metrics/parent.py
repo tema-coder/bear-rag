@@ -66,6 +66,10 @@ class ParentMetrics:
     answer_containment_at: Mapping[int, float]
     by_format: Mapping[str, Mapping[str, float]]
     by_document: Mapping[str, Mapping[str, float]]
+    #: Диагностика E3-T4 (G-2): доля чанков с ``parent_id`` реального заголовка.
+    header_parent_share: float = 0.0
+    #: Диагностика E3-T4: доля чанков с непустым ``parent_id`` (у маппера 1.0).
+    parent_id_coverage: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -81,6 +85,12 @@ class ParentMetrics:
         object.__setattr__(self, "by_format", _freeze_groups(self.by_format))
         object.__setattr__(
             self, "by_document", _freeze_groups(self.by_document)
+        )
+        object.__setattr__(
+            self, "header_parent_share", float(self.header_parent_share)
+        )
+        object.__setattr__(
+            self, "parent_id_coverage", float(self.parent_id_coverage)
         )
 
     def flat(self) -> dict[str, float]:

@@ -28,6 +28,8 @@ REQ-11, REQ-15, REQ-24, REQ-26).
     python -m eval.cli collection delete --chunker recursive | --all
     python -m eval.cli index --chunker recursive [--rebuild-index] [--cleanup]
     python -m eval.cli run --chunker recursive [--modes hybrid,dense_only] [--limit N]
+    python -m eval.cli parent-eval --run-id <run_id>
+    python -m eval.cli report --run-id <run_id>
 """
 
 from __future__ import annotations
@@ -57,6 +59,13 @@ def _default_datasets_dir() -> Path:
     from eval.config import EVAL_ROOT
 
     return EVAL_ROOT / "datasets" / "local"
+
+
+def _default_results_dir() -> Path:
+    """Каталог результатов по умолчанию: ``eval/results``."""
+    from eval.config import EVAL_ROOT
+
+    return EVAL_ROOT / "results"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -394,6 +403,50 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="каталог результатов eval/results (default: eval/results)",
+    )
+
+    parent_eval = subparsers.add_parser(
+        "parent-eval",
+        help="parent-метрики слоя 3 из готовых артефактов E3 (без поиска)",
+    )
+    parent_eval.add_argument(
+        "--run-id",
+        required=True,
+        help="идентификатор прогона в eval/results/<run_id>",
+    )
+    parent_eval.add_argument(
+        "--results",
+        type=Path,
+        default=None,
+        help="каталог результатов (default: eval/results)",
+    )
+    parent_eval.add_argument(
+        "--datasets",
+        type=Path,
+        default=None,
+        help="каталог chunks/ и failures.jsonl (default: eval/datasets/local)",
+    )
+    parent_eval.add_argument(
+        "--labels",
+        type=Path,
+        default=None,
+        help="labels.jsonl (default: <datasets>/labels.jsonl)",
+    )
+
+    report = subparsers.add_parser(
+        "report",
+        help="Markdown-отчёт из готовых артефактов прогона (без поиска)",
+    )
+    report.add_argument(
+        "--run-id",
+        required=True,
+        help="идентификатор прогона в eval/results/<run_id>",
+    )
+    report.add_argument(
+        "--results",
+        type=Path,
+        default=None,
+        help="каталог результатов (default: eval/results)",
     )
     return parser
 
@@ -971,6 +1024,179 @@ def _run_retrieval(
     return EXIT_OK
 
 
+def _run_parent_eval(
+    run_id: str,
+    *,
+    results: Path | None,
+    datasets: Path | None,
+    labels: Path | None,
+) -> int:
+    """Дополняет ``run.json`` parent-метриками из готовых артефактов (E3-T4).
+
+    Поиск не выполняется: читаются ``per_query.jsonl`` прогона E3-T3,
+    ``chunks/*.json`` E2 и ``labels.jsonl``. ``per_query.jsonl`` не
+    перезаписывается; обновляется только ``run.json``. Пропавший документ
+    даёт ``failed=1`` стадии ``report`` и не роняет команду (AC-11, REQ-16).
+    """
+    from eval.datasets.labels import load_labels
+    from eval.harness.failures import (
+        append_failures,
+        count_by_stage,
+        failure_row,
+        read_failures,
+    )
+    from eval.harness.parents import (
+        ParentIndex,
+        evaluate_parents,
+        parent_metrics_payload,
+    )
+    from eval.io.jsonl import read_json, read_jsonl, write_json
+
+    results_dir = Path(results) if results is not None else _default_results_dir()
+    datasets_dir = (
+        Path(datasets) if datasets is not None else _default_datasets_dir()
+    )
+    run_dir = results_dir / run_id
+    run = read_json(run_dir / "run.json")
+    if not isinstance(run, Mapping):
+        raise ValueError("run.json must be an object")
+    chunker = run.get("chunker")
+    if not isinstance(chunker, str) or not chunker:
+        raise ValueError("run.json is missing chunker")
+
+    rows = read_jsonl(run_dir / "per_query.jsonl")
+    run_question_ids = {
+        str(row.get("question_id"))
+        for row in rows
+        if isinstance(row.get("question_id"), str)
+    }
+    labels_path = Path(labels) if labels is not None else datasets_dir / "labels.jsonl"
+    accepted = tuple(
+        label
+        for label in load_labels(labels_path)
+        if label.judge_verdict == "accept"
+        and label.question_id in run_question_ids
+    )
+    parent_index = ParentIndex.from_chunks_dir(datasets_dir / "chunks", chunker)
+
+    journal_path = datasets_dir / "failures.jsonl"
+    missing_documents = sorted(
+        {
+            label.document_id
+            for label in accepted
+            if not parent_index.has_document(label.document_id)
+        }
+    )
+    if missing_documents:
+        append_failures(
+            journal_path,
+            (
+                failure_row(
+                    "report",
+                    document_id=document_id,
+                    error_type="missing_document",
+                    message=(
+                        f"document is absent from chunks/*.{chunker}.json"
+                    ),
+                    run_id=run_id,
+                )
+                for document_id in missing_documents
+            ),
+        )
+
+    modes = [
+        str(mode) for mode in (run.get("modes") or []) if isinstance(mode, str)
+    ]
+    if not modes:
+        modes = sorted({str(row.get("mode")) for row in rows if row.get("mode")})
+    parent_payload: dict[str, Any] = {}
+    for mode in modes:
+        mode_records = tuple(
+            row for row in rows if row.get("mode") == mode
+        )
+        metrics = evaluate_parents(mode_records, parent_index, accepted)
+        parent_payload[mode] = parent_metrics_payload(metrics, accepted)
+
+    run_failures = read_failures(run_dir / "failures.jsonl")
+    journal_rows = read_failures(journal_path)
+    failed_by_stage = count_by_stage((*journal_rows, *run_failures))
+
+    metrics = run.get("metrics")
+    updated: dict[str, Any] = {
+        **run,
+        "metrics": {
+            **(dict(metrics) if isinstance(metrics, Mapping) else {}),
+            "parent": parent_payload,
+        },
+        "parent_assembly": parent_index.assembly_summary(),
+        "parent_diagnostics": parent_index.diagnostics(),
+        "failed_by_stage": failed_by_stage,
+    }
+    # Корпусные счётчики: в run.json T3 их нет, а отчёт REQ-13 их печатает.
+    updated.setdefault("chunks_total", parent_index.chunks_total)
+    updated.setdefault("questions", run.get("queries_total", len(accepted)))
+    # Окружение индексации (device/dtype/cold) переносится в run.json, если
+    # прогон T3 его не сохранил: отчёт берёт эти поля из одного файла.
+    index_run_id = run.get("index_run_id")
+    if isinstance(index_run_id, str) and index_run_id:
+        index_run_path = results_dir / index_run_id / "run.json"
+        if index_run_path.is_file():
+            index_run = read_json(index_run_path)
+            if isinstance(index_run, Mapping):
+                for name in (
+                    "embedding_device",
+                    "embedding_dtype",
+                    "sparse_device",
+                    "sparse_dtype",
+                    "cold",
+                    "warm_duration_s",
+                    "qdrant_server_version",
+                    "embedder_model",
+                    "sparse_model",
+                    "seed",
+                ):
+                    if name not in updated and name in index_run:
+                        updated[name] = index_run[name]
+                if "documents" not in updated and "documents_indexed" in index_run:
+                    updated["documents"] = index_run["documents_indexed"]
+    write_json(run_dir / "run.json", updated)
+
+    parts: list[str] = []
+    for mode in modes:
+        overall = parent_payload[mode]["overall"]
+        parts.append(
+            f"{mode} ParentRecall@10={overall['parent_recall@10']:.3f} "
+            f"AnswerContainment@10={overall['answer_containment@10']:.3f}"
+        )
+    print(
+        "eval parent-eval ok: "
+        f"run_id={run_id} missing_documents={len(missing_documents)} "
+        + " | ".join(parts)
+        + f" → {run_dir / 'run.json'}"
+    )
+    return EXIT_OK
+
+
+def _run_report(run_id: str, *, results: Path | None) -> int:
+    """Рендерит ``report.md`` из готовых артефактов прогона (E3-T4, REQ-13).
+
+    Поиск, метрики и сеть не используются: единственный вход — ``run.json``.
+    """
+    from eval.io.jsonl import read_json
+    from eval.report.markdown import render_report
+
+    results_dir = Path(results) if results is not None else _default_results_dir()
+    run_dir = results_dir / run_id
+    run = read_json(run_dir / "run.json")
+    if not isinstance(run, Mapping):
+        raise ValueError("run.json must be an object")
+    report = render_report(run, title=f"Eval run {run_id}")
+    target = run_dir / "report.md"
+    target.write_text(report, encoding="utf-8", newline="\n")
+    print(f"eval report ok: run_id={run_id} → {target}")
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Точка входа CLI; возвращает код процесса (0/2/3)."""
     from rag_parser.core.errors import (
@@ -1049,6 +1275,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 datasets=args.datasets,
                 out=args.out,
             )
+        if args.command == "parent-eval":
+            return _run_parent_eval(
+                args.run_id,
+                results=args.results,
+                datasets=args.datasets,
+                labels=args.labels,
+            )
+        if args.command == "report":
+            return _run_report(args.run_id, results=args.results)
     except VectorStoreUnavailableError as exc:
         print(f"eval {command} unavailable: {exc}", file=sys.stderr)
         return EXIT_UNAVAILABLE

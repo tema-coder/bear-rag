@@ -309,14 +309,18 @@ def _read_meta(extracted_dir: Path, document_id: str) -> Mapping[str, Any] | Non
 
 
 def _failure_row(
-    document_id: str, error_type: str, message: object
+    document_id: str,
+    error_type: str,
+    message: object,
+    run_id: str,
 ) -> dict[str, Any]:
-    """Запись ``failures.jsonl`` стадии индексации (контракт E3-T2)."""
+    """Запись ``failures.jsonl`` стадии индексации (контракт E3-T2/E3-T4)."""
     return {
         "stage": INDEX_STAGE,
         "document_id": document_id,
         "error_type": error_type,
         "message": sanitize_message(message, limit=_MESSAGE_LIMIT),
+        "run_id": run_id,
     }
 
 
@@ -543,6 +547,9 @@ def index_corpus(
     space_id = str(settings.DEFAULT_SPACE_ID)
     session_id = _collection_scope(config_digest)
     dim = int(stack.embedding.dimension)
+    effective_run_id = run_id or make_run_id(
+        datetime.now(timezone.utc), config_digest
+    )
 
     # --- 1. Загрузка чанков и сбор ожидаемого числа точек ------------- #
     loaded: list[tuple[Mapping[str, Any], tuple[Chunk, ...]]] = []
@@ -560,6 +567,7 @@ def index_corpus(
                     str((meta or {}).get("error_type") or "extraction_failed"),
                     (meta or {}).get("error_message")
                     or "document is not ok at extraction stage",
+                    effective_run_id,
                 )
             )
             continue
@@ -569,7 +577,9 @@ def index_corpus(
             )
         except Exception as exc:  # REQ-16: один документ не валит прогон
             new_failures.append(
-                _failure_row(document_id, type(exc).__name__, exc)
+                _failure_row(
+                    document_id, type(exc).__name__, exc, effective_run_id
+                )
             )
             continue
         loaded.append((record, chunks))
@@ -632,7 +642,9 @@ def index_corpus(
                 )
             except Exception as exc:  # REQ-16: документ → failures, прогон идёт
                 new_failures.append(
-                    _failure_row(document_id, type(exc).__name__, exc)
+                    _failure_row(
+                    document_id, type(exc).__name__, exc, effective_run_id
+                )
                 )
                 continue
             indexed += int(result.indexed)
@@ -658,9 +670,6 @@ def index_corpus(
     write_jsonl(failures_target, merged_failures)
 
     duration_s = time.perf_counter() - started
-    effective_run_id = run_id or make_run_id(
-        datetime.now(timezone.utc), config_digest
-    )
     failed_documents = sorted({row["document_id"] for row in new_failures})
     run = _build_run(
         run_id=effective_run_id,

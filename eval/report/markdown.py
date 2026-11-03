@@ -69,6 +69,169 @@ def _versions_table(run: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _environment_config(run: Mapping[str, Any]) -> list[str]:
+    """Блок «Окружение/конфиг»: параметры прогона и устройства (E3-T4)."""
+    fields = (
+        "config_hash",
+        "collection_name",
+        "hnsw_ef",
+        "effective_ef",
+        "embedding_device",
+        "embedding_dtype",
+        "sparse_device",
+        "sparse_dtype",
+        "cold",
+        "warm_duration_s",
+        "peak_rss_mb",
+    )
+    lines = [
+        "### Окружение/конфиг",
+        "",
+        "| Параметр | Значение |",
+        "|---|---|",
+    ]
+    for name in fields:
+        lines.append(f"| {name} | {_number(run.get(name))} |")
+    versions = run.get("versions") or {}
+    if isinstance(versions, Mapping) and versions:
+        rendered = ", ".join(
+            f"{name}={_number(versions[name])}" for name in sorted(versions)
+        )
+        lines.append(f"| versions | {rendered} |")
+    else:
+        lines.append("| versions | н/д |")
+    return lines
+
+
+def _retrieval_lines(run: Mapping[str, Any]) -> list[str]:
+    """Секция «Слой 2»: retrieval по режимам или плоский smoke-формат."""
+    metrics = run.get("metrics")
+    retrieval = metrics.get("retrieval") if isinstance(metrics, Mapping) else None
+    if isinstance(retrieval, Mapping) and retrieval:
+        modes = [
+            str(mode) for mode in (run.get("modes") or []) if str(mode) in retrieval
+        ]
+        if not modes:
+            modes = sorted(str(mode) for mode in retrieval)
+        keys = sorted(
+            {
+                str(key)
+                for mode in modes
+                for key in ((retrieval.get(mode) or {}).get("overall") or {})
+            }
+        )
+        if keys:
+            lines = [
+                "| Метрика | " + " | ".join(modes) + " |",
+                "|---|" + "---|" * len(modes),
+            ]
+            for key in keys:
+                values = [
+                    _number(
+                        ((retrieval.get(mode) or {}).get("overall") or {}).get(key)
+                    )
+                    for mode in modes
+                ]
+                lines.append(f"| {key} | " + " | ".join(values) + " |")
+            return lines
+    flat = run.get("retrieval") or {}
+    return _metrics_table(flat if isinstance(flat, Mapping) else {})
+
+
+def _parent_mode_lines(run: Mapping[str, Any]) -> list[str]:
+    """Секция «Слой 3»: ParentRecall/AnswerContainment по режимам (REQ-9)."""
+    parent = run.get("metrics", {}).get("parent") if isinstance(
+        run.get("metrics"), Mapping
+    ) else None
+    if not isinstance(parent, Mapping) or not parent:
+        # Smoke-формат E1: плоский ``run["parent"]``.
+        flat = run.get("parent") or {}
+        return _metrics_table(flat if isinstance(flat, Mapping) else {})
+
+    modes = [
+        str(mode)
+        for mode in (run.get("modes") or [])
+        if str(mode) in parent
+    ]
+    if not modes:
+        modes = sorted(str(mode) for mode in parent)
+    keys = (
+        "parent_recall@1",
+        "parent_recall@5",
+        "parent_recall@10",
+        "answer_containment@1",
+        "answer_containment@5",
+        "answer_containment@10",
+        "questions",
+    )
+    lines = [
+        "| Метрика | " + " | ".join(modes) + " |",
+        "|---|" + "---|" * len(modes),
+    ]
+    for key in keys:
+        values = [
+            _number((parent.get(mode) or {}).get("overall", {}).get(key))
+            for mode in modes
+        ]
+        lines.append(f"| {key} | " + " | ".join(values) + " |")
+
+    diagnostics = run.get("parent_diagnostics") or {}
+    if isinstance(diagnostics, Mapping) and diagnostics:
+        lines.extend(["", "**Диагностика:**"])
+        for name in sorted(diagnostics):
+            lines.append(f"- `{name}`: {_number(diagnostics[name])}")
+
+    assembly = run.get("parent_assembly") or {}
+    if isinstance(assembly, Mapping) and assembly:
+        lines.append(
+            "- `parent_assembly`: "
+            f"mode={_number(assembly.get('mode'))}, "
+            f"parents_total={_number(assembly.get('parents_total'))}, "
+            f"chunks_total={_number(assembly.get('chunks_total'))}"
+        )
+
+    for mode in modes:
+        groups = (parent.get(mode) or {}).get("by_question_type") or {}
+        if not isinstance(groups, Mapping) or not groups:
+            continue
+        lines.extend(
+            [
+                "",
+                f"#### {mode}: разбивка по question_type",
+                "",
+                "| question_type | parent_recall@1 | parent_recall@5 | "
+                "parent_recall@10 | answer_containment@1 | "
+                "answer_containment@5 | answer_containment@10 | questions |",
+                "|---|---|---|---|---|---|---|---|",
+            ]
+        )
+        for label in sorted(groups):
+            values = groups[label]
+            if not isinstance(values, Mapping):
+                continue
+            cells = [_number(values.get(key)) for key in keys]
+            lines.append(f"| {label} | " + " | ".join(cells) + " |")
+    return lines
+
+
+def _failure_lines(run: Mapping[str, Any]) -> list[str]:
+    """Секция «Ошибки»: счётчики по стадиям и ссылка на журнал (REQ-16)."""
+    failed_by_stage = run.get("failed_by_stage")
+    failures = run.get("failures") or []
+    if isinstance(failed_by_stage, Mapping) and failed_by_stage:
+        lines = ["| Стадия | failed |", "|---|---|"]
+        for stage in sorted(failed_by_stage):
+            lines.append(f"| {stage} | {_number(failed_by_stage[stage])} |")
+        lines.extend(["", "Источник: [failures.jsonl](failures.jsonl)."])
+    elif failures:
+        lines = ["| # | Ошибка |", "|---|---|"]
+        for index, failure in enumerate(failures, start=1):
+            lines.append(f"| {index} | {_number(failure)} |")
+    else:
+        lines = ["Ошибок нет (`failures=[]`)."]
+    return lines
+
+
 def _by_format_lines(run: Mapping[str, Any]) -> list[str]:
     """Секция «Разбивка по форматам» из ``retrieval.by_format``."""
     retrieval = run.get("retrieval") or {}
@@ -102,14 +265,11 @@ def render_report(run: Mapping[str, Any], *, title: str) -> str:
 
     durations = run.get("durations_ms") or {}
     integrity = run.get("integrity") or {}
-    retrieval = run.get("retrieval") or {}
-    parent = run.get("parent") or {}
-    failures = run.get("failures") or []
     configuration = run.get("configuration") or {}
 
     sections: dict[str, list[str]] = {}
 
-    sections["Окружение"] = _versions_table(run)
+    sections["Окружение"] = _versions_table(run) + [""] + _environment_config(run)
     sections["Корпус"] = [
         "| Параметр | Значение |",
         "|---|---|",
@@ -131,18 +291,12 @@ def render_report(run: Mapping[str, Any], *, title: str) -> str:
         )
     sections["Конфигурация"] = config_lines
     sections["Слой 1 — целостность"] = _metrics_table(integrity)
-    sections["Слой 2 — retrieval"] = _metrics_table(retrieval)
-    sections["Слой 3 — достаточность контекста"] = _metrics_table(parent)
+    sections["Слой 2 — retrieval"] = _retrieval_lines(run)
+    sections["Слой 3 — достаточность контекста"] = _parent_mode_lines(run)
     sections["Реранк"] = [NOT_RUN]
     sections["MIRACL"] = [NOT_RUN]
     sections["Разбивка по форматам"] = _by_format_lines(run)
-    if failures:
-        error_lines = ["| # | Ошибка |", "|---|---|"]
-        for index, failure in enumerate(failures, start=1):
-            error_lines.append(f"| {index} | {_number(failure)} |")
-        sections["Ошибки"] = error_lines
-    else:
-        sections["Ошибки"] = ["Ошибок нет (`failures=[]`)."]
+    sections["Ошибки"] = _failure_lines(run)
     cost_lines = ["| Параметр | Значение |", "|---|---|"]
     for key in sorted(durations):
         cost_lines.append(f"| {key} | {_number(durations[key])} |")

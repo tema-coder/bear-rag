@@ -623,14 +623,19 @@ def _latency(records: Sequence[QueryRecord]) -> dict[str, Any]:
     }
 
 
-def _failure_row(record: QueryRecord) -> dict[str, Any]:
-    """Запись ``failures.jsonl`` стадии ``query`` (REQ-16)."""
+def _failure_row(record: QueryRecord, run_id: str) -> dict[str, Any]:
+    """Запись ``failures.jsonl`` стадии ``query`` (REQ-16, E3-T4).
+
+    ``mode`` остаётся диагностикой абляции, ``run_id`` — обязательное поле
+    единой схемы журнала.
+    """
     return {
         "stage": QUERY_STAGE,
         "question_id": record.question_id,
         "mode": record.mode,
         "error_type": record.error_type or "EvalRunError",
         "message": sanitize_message(record.error, limit=_MESSAGE_LIMIT),
+        "run_id": run_id,
     }
 
 
@@ -769,7 +774,7 @@ def run_retrieval(
         for record in mode_records:
             rows.append(record.to_row())
             if record.error is not None:
-                failures.append(_failure_row(record))
+                failures.append(_failure_row(record, effective_run_id))
 
     # --- 2. Метрики и тайминги ----------------------------------------- #
     metrics_by_mode = {
