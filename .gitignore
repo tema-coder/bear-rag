@@ -58,5 +58,6 @@ eval/datasets/local/integrity_summary.json
 # (синтетические данные) — в git не грузим, файл воспроизводится локально.
 eval/datasets/local/labels.jsonl
 eval/datasets/miracl/
+eval/datasets/miracl_ru/
 eval/results/
 eval/.cache/
