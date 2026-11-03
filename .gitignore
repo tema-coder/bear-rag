@@ -57,7 +57,6 @@ eval/datasets/local/integrity_summary.json
 # Решение владельца 2026-11-02: labels.jsonl содержит span из таблицы с ПДн
 # (синтетические данные) — в git не грузим, файл воспроизводится локально.
 eval/datasets/local/labels.jsonl
-eval/datasets/miracl/
-eval/datasets/miracl_ru/
+eval/datasets/rubq2/
 eval/results/
 eval/.cache/
