@@ -27,6 +27,7 @@ REQ-11, REQ-15, REQ-24, REQ-26).
     python -m eval.cli collection verify --chunker recursive
     python -m eval.cli collection delete --chunker recursive | --all
     python -m eval.cli index --chunker recursive [--rebuild-index] [--cleanup]
+    python -m eval.cli run --chunker recursive [--modes hybrid,dense_only] [--limit N]
 """
 
 from __future__ import annotations
@@ -335,6 +336,60 @@ def _parser() -> argparse.ArgumentParser:
         help="каталог extracted/, chunks/, failures.jsonl (default: eval/datasets/local)",
     )
     index.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="каталог результатов eval/results (default: eval/results)",
+    )
+
+    run = subparsers.add_parser(
+        "run",
+        help="retrieval-прогон по labels: hybrid и dense-only (REQ-7/8/19/25)",
+    )
+    run.add_argument(
+        "--chunker",
+        required=True,
+        choices=CHUNKERS,
+        help="конфиг чанкинга проиндексированной коллекции",
+    )
+    run.add_argument(
+        "--modes",
+        default="hybrid,dense_only",
+        metavar="LIST",
+        help="режимы через запятую (default: hybrid,dense_only)",
+    )
+    run.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="взять первые N вопросов (smoke/отладка, помечается в run.json)",
+    )
+    run.add_argument(
+        "--index-run",
+        type=Path,
+        default=None,
+        help="каталог (или run.json) прогона индексации "
+        "(default: последний для чанкера)",
+    )
+    run.add_argument(
+        "--labels",
+        type=Path,
+        default=None,
+        help="labels.jsonl (default: eval/datasets/local/labels.jsonl)",
+    )
+    run.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="manifest.json (default: eval/datasets/local/manifest.json)",
+    )
+    run.add_argument(
+        "--datasets",
+        type=Path,
+        default=None,
+        help="каталог chunks/ (default: eval/datasets/local)",
+    )
+    run.add_argument(
         "--out",
         type=Path,
         default=None,
@@ -771,6 +826,151 @@ def _run_index(
     return EXIT_OK
 
 
+def _find_index_run(
+    results_dir: Path, chunker: str
+) -> tuple[str, Path, Mapping]:
+    """Последний ``run.json`` индексации для чанкера (E3-T2).
+
+    Кандидат — каталог с ``run.json``, где совпадают ``chunker`` и каноничное
+    имя ``rag_eval_*``. Сортировка по ``run_id`` (timestamp-префикс) даёт
+    последний прогон без чтения mtime.
+
+    Raises:
+        EvalConfigError: подходящего прогона нет.
+        EvalDataError: ``run.json`` не объект.
+    """
+    from eval.errors import EvalConfigError, EvalDataError
+    from eval.io.jsonl import read_json
+
+    candidates: list[tuple[str, Path, Mapping]] = []
+    for path in sorted(Path(results_dir).glob("*/run.json")):
+        try:
+            run = read_json(path)
+        except Exception:  # битый чужой артефакт не мешает поиску
+            continue
+        if not isinstance(run, Mapping):
+            raise EvalDataError(f"run.json {path.name!r} is not an object")
+        if run.get("chunker") != chunker:
+            continue
+        if not str(run.get("collection_name") or "").startswith("rag_eval_"):
+            continue
+        if "session_id" not in run:
+            continue
+        candidates.append((str(run.get("run_id") or path.parent.name), path, run))
+    if not candidates:
+        raise EvalConfigError(
+            f"no index run for chunker {chunker!r} in {results_dir}; "
+            "run `python -m eval index --chunker ...` first"
+        )
+    candidates.sort(key=lambda item: item[0])
+    return candidates[-1]
+
+
+def _run_retrieval(
+    chunker: str,
+    *,
+    modes: str,
+    limit: int | None,
+    index_run: Path | None,
+    labels: Path | None,
+    manifest: Path | None,
+    datasets: Path | None,
+    out: Path | None,
+) -> int:
+    """Retrieval-прогон hybrid/dense-only по эталонам (E3-T3)."""
+    from dataclasses import replace as dataclass_replace
+
+    from eval.config import config_hash
+    from eval.errors import EvalConfigError, EvalDataError
+    from eval.harness.retrieval import (
+        load_corpus_index,
+        load_queries,
+        run_retrieval,
+    )
+    from eval.io.jsonl import read_json
+    from eval.runtime import set_offline_env
+    from eval.store import build_eval_client
+    from eval.store.stack import build_eval_stack
+    from rag_parser.core.ports import RetrievalFilters
+
+    set_offline_env()
+    config = _index_config(manifest, datasets, out)
+    if labels is not None:
+        config = dataclass_replace(config, labels_path=Path(labels))
+    mode_names = tuple(part.strip() for part in modes.split(",") if part.strip())
+    digest = config_hash(config, chunker=chunker)
+
+    if index_run is None:
+        _, index_run_path, index_run_data = _find_index_run(
+            config.paths.results, chunker
+        )
+    else:
+        index_run_path = Path(index_run)
+        if index_run_path.is_dir():
+            index_run_path = index_run_path / "run.json"
+        index_run_data = read_json(index_run_path)
+        if not isinstance(index_run_data, Mapping):
+            raise EvalDataError("index run.json must be an object")
+
+    stored_digest = str(index_run_data.get("config_hash") or "")
+    if stored_digest != digest:
+        raise EvalConfigError(
+            "index run config_hash does not match current ENV; "
+            f"expected {digest}, run.json has {stored_digest!r}"
+        )
+    collection = str(index_run_data.get("collection_name") or "")
+    if not collection:
+        raise EvalDataError("index run.json is missing 'collection_name'")
+
+    settings = _settings().model_copy(update={"RRF_K": int(config.rrf_k)})
+    client = build_eval_client(settings)
+    stack = build_eval_stack(
+        settings, client=client, collection=collection, chunker=chunker
+    )
+    filters = RetrievalFilters.scoped(
+        str(index_run_data["session_id"]),
+        str(index_run_data["tenant_id"]),
+        str(index_run_data["space_id"]),
+    )
+    queries = load_queries(config, limit=limit)
+    corpus_index = load_corpus_index(config.paths.datasets / "chunks", chunker)
+    result = run_retrieval(
+        config,
+        chunker=chunker,
+        stack=stack,
+        queries=queries,
+        modes=mode_names,
+        corpus_index=corpus_index,
+        index_run=index_run_data,
+        filters=filters,
+        results_dir=config.paths.results,
+        collection=collection,
+        limit=limit,
+    )
+
+    parts: list[str] = []
+    for mode in mode_names:
+        overall = result.run["metrics"]["retrieval"][mode]["overall"]
+        latency = result.run["latency"][mode]
+        parts.append(
+            f"{mode} recall@10={overall['recall@10']:.3f} "
+            f"ndcg@10={overall['ndcg@10']:.3f} "
+            f"mrr@10={overall['mrr@10']:.3f} "
+            f"precision@10={overall['precision@10']:.3f} "
+            f"p50={latency['total_p50_ms']:.1f}ms "
+            f"p95={latency['total_p95_ms']:.1f}ms"
+        )
+    print(
+        "eval run ok: "
+        f"run_id={result.run_id} rows={result.run['per_query_rows']} "
+        f"queries={result.run['queries_total']} "
+        f"failed={result.run['queries_failed']} "
+        + " | ".join(parts)
+        + f" → {result.out_dir}"
+    )
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Точка входа CLI; возвращает код процесса (0/2/3)."""
     from rag_parser.core.errors import (
@@ -834,6 +1034,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.chunker,
                 rebuild=args.rebuild_index,
                 cleanup=args.cleanup,
+                manifest=args.manifest,
+                datasets=args.datasets,
+                out=args.out,
+            )
+        if args.command == "run":
+            return _run_retrieval(
+                args.chunker,
+                modes=args.modes,
+                limit=args.limit,
+                index_run=args.index_run,
+                labels=args.labels,
                 manifest=args.manifest,
                 datasets=args.datasets,
                 out=args.out,

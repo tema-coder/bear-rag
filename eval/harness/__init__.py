@@ -2,4 +2,4 @@
 
 from __future__ import annotations
 
-__all__ = ["composition", "smoke"]
+__all__ = ["composition", "retrieval", "smoke"]
