@@ -1,4 +1,4 @@
-"""Markdown-отчёт прогона: 12 обязательных секций (REQ-13).
+"""Markdown-отчёт прогона: обязательные секции REQ-13 + «Воспроизводимость».
 
 Единственная точка форматирования: числа берутся из ``run.json`` и больше
 нигде не пересчитываются. Секции, которых в smoke нет (реранк, MIRACL),
@@ -28,6 +28,7 @@ REQUIRED_SECTIONS: Final[tuple[str, ...]] = (
     "Разбивка по форматам",
     "Ошибки",
     "Стоимость",
+    "Воспроизводимость",
     "Угрозы валидности",
 )
 
@@ -249,12 +250,64 @@ def _failure_lines(run: Mapping[str, Any]) -> list[str]:
 
 
 def _by_format_lines(run: Mapping[str, Any]) -> list[str]:
-    """Секция «Разбивка по форматам» из ``retrieval.by_format``."""
-    retrieval = run.get("retrieval") or {}
-    groups = retrieval.get("by_format") or {}
+    """Секция «Разбивка по форматам» из ``metrics.retrieval[mode].by_format``.
+
+    E3 пишет разбивку по режимам (hybrid/dense_only); плоский
+    ``run["retrieval"]["by_format"]`` остаётся fallback для smoke E1.
+    """
+    metrics = run.get("metrics")
+    retrieval = metrics.get("retrieval") if isinstance(metrics, Mapping) else None
+    if isinstance(retrieval, Mapping) and retrieval:
+        modes = [
+            str(mode) for mode in (run.get("modes") or []) if str(mode) in retrieval
+        ]
+        if not modes:
+            modes = sorted(str(mode) for mode in retrieval)
+        lines: list[str] = []
+        for mode in modes:
+            groups = (retrieval.get(mode) or {}).get("by_format") or {}
+            if not isinstance(groups, Mapping) or not groups:
+                continue
+            by_name = {str(name): values for name, values in groups.items()}
+            formats = sorted(by_name)
+            keys = sorted(
+                {
+                    str(key)
+                    for values in by_name.values()
+                    if isinstance(values, Mapping)
+                    for key in values
+                    if not isinstance(values[key], Mapping)
+                }
+            )
+            if not keys:
+                continue
+            lines.extend(
+                [
+                    "",
+                    f"#### {mode}",
+                    "",
+                    "| Метрика | " + " | ".join(formats) + " |",
+                    "|---|" + "---|" * len(formats),
+                ]
+            )
+            for key in keys:
+                cells = [
+                    _number(
+                        (by_name[name] or {}).get(key)
+                        if isinstance(by_name[name], Mapping)
+                        else None
+                    )
+                    for name in formats
+                ]
+                lines.append(f"| {key} | " + " | ".join(cells) + " |")
+        if lines:
+            return lines
+
+    flat = run.get("retrieval") or {}
+    groups = flat.get("by_format") if isinstance(flat, Mapping) else None
     if not isinstance(groups, Mapping) or not groups:
         return [NOT_RUN]
-    lines: list[str] = []
+    lines = []
     for group in sorted(groups):
         values = groups[group]
         if not isinstance(values, Mapping):
@@ -266,12 +319,166 @@ def _by_format_lines(run: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def render_report(run: Mapping[str, Any], *, title: str) -> str:
-    """Рендерит Markdown-отчёт со всеми 12 секциями REQ-13.
+def _reproducibility_lines(run: Mapping[str, Any]) -> list[str]:
+    """Секция «Воспроизводимость»: drift warm-пары (AC-10, REQ-14)."""
+    reproducibility = run.get("reproducibility")
+    if not isinstance(reproducibility, Mapping) or not reproducibility:
+        return ["не измерялось"]
+    order = (
+        "compared_run_id",
+        "metric_drift_pp",
+        "metrics_compared",
+        "tolerance_pp",
+        "within_tolerance",
+        "stub_bitwise_equal",
+    )
+    keys = [key for key in order if key in reproducibility]
+    keys.extend(
+        sorted(str(key) for key in reproducibility if str(key) not in order)
+    )
+    lines = ["| Параметр | Значение |", "|---|---|"]
+    for key in keys:
+        lines.append(f"| {key} | {_number(reproducibility.get(key))} |")
+    return lines
+
+
+def _integrity_lines(
+    run: Mapping[str, Any], integrity_summary: Mapping[str, Any] | None
+) -> list[str]:
+    """Секция «Слой 1»: ``integrity_summary.json`` из E2 или ссылка на E2."""
+    integrity = run.get("integrity")
+    if isinstance(integrity, Mapping) and integrity:
+        return _metrics_table(integrity)
+
+    by_chunker = (
+        integrity_summary.get("by_chunker")
+        if isinstance(integrity_summary, Mapping)
+        else None
+    )
+    if isinstance(by_chunker, Mapping) and by_chunker:
+        chunker = str(run.get("chunker") or "")
+        names = [chunker] if chunker in by_chunker else sorted(
+            str(name) for name in by_chunker
+        )
+        keys = (
+            "documents",
+            "chunks_total",
+            "failed_documents",
+            "chunk_tokens_p50",
+            "chunk_tokens_p95",
+            "empty_chunks_share",
+            "duplicate_chunks_share",
+            "header_coverage",
+            "parent_id_coverage",
+            "text_coverage",
+            "table_ratio",
+            "overflow_share",
+        )
+        lines = [
+            "| Метрика | " + " | ".join(names) + " |",
+            "|---|" + "---|" * len(names),
+        ]
+        for key in keys:
+            cells = [
+                _number(
+                    (by_chunker.get(name) or {}).get(key)
+                    if isinstance(by_chunker.get(name), Mapping)
+                    else None
+                )
+                for name in names
+            ]
+            lines.append(f"| {key} | " + " | ".join(cells) + " |")
+        lines.extend(
+            [
+                "",
+                "Источник: `eval/datasets/local/integrity_summary.json` (E2).",
+            ]
+        )
+        return lines
+
+    return [
+        "Слой 1 считается в E2 и в E3 не пересчитывался: "
+        "см. `eval/datasets/local/integrity.csv` (E2 integrity)."
+    ]
+
+
+def _validity_lines(run: Mapping[str, Any]) -> list[str]:
+    """Секция «Угрозы валидности» из фактов ``run.json`` (REQ-13).
+
+    Stub-прогон сохраняет прежний текст smoke-угроз; боевой прогон получает
+    угрозы из модели/устройства/корпуса/коллекции этого прогона.
+    """
+    model = str(run.get("embedder_model") or "")
+    if not model or model.startswith("stub"):
+        return [
+            "- Stub-эмбеддер и stub-sparse детерминированы, но **не семантические**: "
+            "метрики проверяют проводку и формулы, а не качество поиска.",
+            "- Корпус smoke — 3 синтетических Markdown-документа, а не реальные "
+            "14 форматов; числа не переносятся на прод-корпус.",
+            "- Latency зависит от машины и не является результатом бенчмарка.",
+            "- Сеть и веса моделей в smoke не используются (REQ-15, AC-9).",
+        ]
+
+    documents = run.get("documents")
+    if documents is None:
+        documents = run.get("documents_indexed")
+    failed_documents = run.get("failed_documents")
+    if isinstance(failed_documents, (list, tuple)):
+        failed_text = str(len(failed_documents))
+    elif failed_documents is not None:
+        failed_text = _number(failed_documents)
+    else:
+        failed_by_stage = run.get("failed_by_stage")
+        if isinstance(failed_by_stage, Mapping) and failed_by_stage:
+            failed_text = "н/д (failed_by_stage: " + ", ".join(
+                f"{stage}={_number(failed_by_stage[stage])}"
+                for stage in sorted(failed_by_stage)
+            ) + ")"
+        else:
+            failed_text = "н/д"
+    cold = run.get("cold")
+    if cold is True:
+        cold_text = "cold"
+    elif cold is False:
+        cold_text = "warm"
+    else:
+        cold_text = "н/д"
+    lines = [
+        f"- Эмбеддер `{model}` ({_number(run.get('embedding_device'))}/"
+        f"{_number(run.get('embedding_dtype'))}), sparse "
+        f"`{_number(run.get('sparse_model'))}` "
+        f"({_number(run.get('sparse_device'))}/{_number(run.get('sparse_dtype'))}).",
+        f"- Корпус: {_number(documents)} документов, "
+        f"{_number(run.get('chunks_total'))} чанков; "
+        f"failed_documents={failed_text}; "
+        f"queries_failed={_number(run.get('queries_failed'))}.",
+        f"- Прогон {cold_text}; коллекция `{_number(run.get('collection_name'))}`.",
+        "- Latency зависит от машины и не является результатом бенчмарка.",
+        "- Веса читаются из локального HF-кэша (`HF_HUB_OFFLINE=1`), "
+        "сеть к HF не используется.",
+    ]
+    if run.get("embedder_revision") is None or run.get("sparse_revision") is None:
+        lines.append(
+            "- Ревизии весов не зафиксированы (`embedder_revision`/"
+            "`sparse_revision` = null): подмена весов на HF не изменит "
+            "`config_hash` (F-03, принятый риск E3)."
+        )
+    return lines
+
+
+def render_report(
+    run: Mapping[str, Any],
+    *,
+    title: str,
+    integrity_summary: Mapping[str, Any] | None = None,
+) -> str:
+    """Рендерит Markdown-отчёт со всеми секциями REQ-13.
 
     Args:
         run: содержимое ``run.json`` (mapping; не мутируется).
         title: заголовок отчёта (обычно «Offline smoke …»).
+        integrity_summary: содержимое ``integrity_summary.json`` (E2) для
+            секции «Слой 1»; ``None`` — честная ссылка на артефакты E2.
 
     Returns:
         Markdown-строка, завершённая переводом строки.
@@ -280,7 +487,6 @@ def render_report(run: Mapping[str, Any], *, title: str) -> str:
         raise TypeError(f"run must be a Mapping; got {type(run).__name__}")
 
     durations = run.get("durations_ms") or {}
-    integrity = run.get("integrity") or {}
     configuration = run.get("configuration") or {}
 
     sections: dict[str, list[str]] = {}
@@ -306,7 +512,7 @@ def render_report(run: Mapping[str, Any], *, title: str) -> str:
             f"| {key} | {_number(configuration[key])} |"
         )
     sections["Конфигурация"] = config_lines
-    sections["Слой 1 — целостность"] = _metrics_table(integrity)
+    sections["Слой 1 — целостность"] = _integrity_lines(run, integrity_summary)
     sections["Слой 2 — retrieval"] = _retrieval_lines(run)
     sections["Слой 3 — достаточность контекста"] = _parent_mode_lines(run)
     sections["Реранк"] = [NOT_RUN]
@@ -320,14 +526,8 @@ def render_report(run: Mapping[str, Any], *, title: str) -> str:
         f"| Пик RSS, МБ | {_format_rss(run.get('peak_rss_mb'))} |"
     )
     sections["Стоимость"] = cost_lines
-    sections["Угрозы валидности"] = [
-        "- Stub-эмбеддер и stub-sparse детерминированы, но **не семантические**: "
-        "метрики проверяют проводку и формулы, а не качество поиска.",
-        "- Корпус smoke — 3 синтетических Markdown-документа, а не реальные "
-        "14 форматов; числа не переносятся на прод-корпус.",
-        "- Latency зависит от машины и не является результатом бенчмарка.",
-        "- Сеть и веса моделей в smoke не используются (REQ-15, AC-9).",
-    ]
+    sections["Воспроизводимость"] = _reproducibility_lines(run)
+    sections["Угрозы валидности"] = _validity_lines(run)
 
     lines = [f"# {title}", ""]
     for name in REQUIRED_SECTIONS:

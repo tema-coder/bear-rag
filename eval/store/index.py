@@ -453,7 +453,7 @@ def _build_run(
         "overlap": int(config.overlap),
         "collection_name": collection,
         "cold": cold,
-        "cold_duration_s": round(duration_s, 3) if cold else 0.0,
+        "cold_duration_s": round(duration_s, 3) if cold else None,
         "warm_duration_s": None if cold else round(duration_s, 3),
         "documents_indexed": int(documents_indexed),
         "chunks_total": int(chunks_total),
@@ -653,8 +653,8 @@ def index_corpus(
             except Exception as exc:  # REQ-16: документ → failures, прогон идёт
                 new_failures.append(
                     _failure_row(
-                    document_id, type(exc).__name__, exc, effective_run_id
-                )
+                        document_id, type(exc).__name__, exc, effective_run_id
+                    )
                 )
                 continue
             indexed += int(result.indexed)

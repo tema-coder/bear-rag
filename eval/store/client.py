@@ -103,7 +103,10 @@ def build_eval_client(settings: Any, *, allow_local: bool = False) -> QdrantClie
         # raise вне except: исходное исключение не попадает в __context__,
         # поэтому URL/ключ не утекают даже через traceback.
         raise failure from None
-    assert client is not None
+    if client is None:  # pragma: no cover - защита инварианта вместо assert
+        raise VectorStoreUnavailableError(
+            f"{_UNAVAILABLE}: cannot connect to Qdrant"
+        ) from None
     return client
 
 
@@ -147,5 +150,8 @@ def qdrant_call(
         failure = VectorStoreUnavailableError(
             f"{_UNAVAILABLE}: {operation} failed"
         )
-    assert failure is not None
+    if failure is None:  # pragma: no cover - защита инварианта вместо assert
+        raise VectorStoreUnavailableError(
+            f"{_UNAVAILABLE}: {operation} failed"
+        ) from None
     raise failure from None

@@ -321,7 +321,7 @@ def test_cold_then_warm_skips_upsert(corpus) -> None:
     assert written["cold"] is False
     assert written["indexed"] == 0
     assert written["warm_duration_s"] is not None
-    assert written["cold_duration_s"] == 0.0
+    assert written["cold_duration_s"] is None
 
 
 def test_rebuild_index_deletes_and_reindexes(corpus) -> None:

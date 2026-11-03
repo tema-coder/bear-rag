@@ -40,6 +40,7 @@ import json
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 __all__ = ["main"]
 
@@ -461,6 +462,13 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="каталог результатов (default: eval/results)",
+    )
+    report.add_argument(
+        "--datasets",
+        type=Path,
+        default=None,
+        help="каталог артефактов E2 для «Слоя 1» "
+        "(default: eval/datasets/local)",
     )
     return parser
 
@@ -913,7 +921,7 @@ def _find_index_run(
     for path in sorted(Path(results_dir).glob("*/run.json")):
         try:
             run = read_json(path)
-        except Exception:  # битый чужой артефакт не мешает поиску
+        except EvalDataError:  # битый чужой артефакт не мешает поиску
             continue
         if not isinstance(run, Mapping):
             raise EvalDataError(f"run.json {path.name!r} is not an object")
@@ -1235,10 +1243,13 @@ def _run_parent_eval(
     return EXIT_OK
 
 
-def _run_report(run_id: str, *, results: Path | None) -> int:
+def _run_report(
+    run_id: str, *, results: Path | None, datasets: Path | None
+) -> int:
     """Рендерит ``report.md`` из готовых артефактов прогона (E3-T4, REQ-13).
 
-    Поиск, метрики и сеть не используются: единственный вход — ``run.json``.
+    Поиск, метрики и сеть не используются: входы — ``run.json`` и (опционально)
+    ``integrity_summary.json`` из E2.
     """
     from eval.io.jsonl import read_json
     from eval.report.markdown import render_report
@@ -1248,7 +1259,18 @@ def _run_report(run_id: str, *, results: Path | None) -> int:
     run = read_json(run_dir / "run.json")
     if not isinstance(run, Mapping):
         raise ValueError("run.json must be an object")
-    report = render_report(run, title=f"Eval run {run_id}")
+    datasets_dir = (
+        Path(datasets) if datasets is not None else _default_datasets_dir()
+    )
+    summary_path = datasets_dir / "integrity_summary.json"
+    integrity_summary: Mapping[str, Any] | None = None
+    if summary_path.is_file():
+        loaded = read_json(summary_path)
+        if isinstance(loaded, Mapping):
+            integrity_summary = loaded
+    report = render_report(
+        run, title=f"Eval run {run_id}", integrity_summary=integrity_summary
+    )
     target = run_dir / "report.md"
     target.write_text(report, encoding="utf-8", newline="\n")
     print(f"eval report ok: run_id={run_id} → {target}")
@@ -1343,7 +1365,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 labels=args.labels,
             )
         if args.command == "report":
-            return _run_report(args.run_id, results=args.results)
+            return _run_report(
+                args.run_id, results=args.results, datasets=args.datasets
+            )
     except VectorStoreUnavailableError as exc:
         print(f"eval {command} unavailable: {exc}", file=sys.stderr)
         return EXIT_UNAVAILABLE

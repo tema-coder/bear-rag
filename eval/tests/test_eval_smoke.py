@@ -150,7 +150,7 @@ def test_smoke_creates_all_artifacts_and_report_sections(
     for key, value in OFFLINE_ENV.items():
         assert os.environ[key] == value
 
-    # Отчёт — ровно 12 секций REQ-13, даже невыполненные помечены.
+    # Отчёт содержит все обязательные секции, даже невыполненные помечены.
     report = (out / "report.md").read_text(encoding="utf-8")
     for section in REQUIRED_SECTIONS:
         assert f"## {section}" in report
