@@ -9,6 +9,7 @@ skipped. Реальные HNSW/payload/адаптер проверяются т�
 
 from __future__ import annotations
 
+import os
 import socket
 import warnings
 from dataclasses import FrozenInstanceError
@@ -55,11 +56,53 @@ def _qdrant_available() -> bool:
         return False
 
 
+def _live_skip_reason() -> str | None:
+    """Причина пропуска live-тестов (None — можно запускать).
+
+    Live-тесты работают с настоящим Qdrant, поэтому включаются только явным
+    ``EVAL_LIVE_QDRANT=1``: обычный ``pytest eval/tests`` не должен трогать
+    живые коллекции (инцидент E3-T3b).
+    """
+    if os.environ.get("EVAL_LIVE_QDRANT") != "1":
+        return "live Qdrant tests disabled: set EVAL_LIVE_QDRANT=1"
+    if not _qdrant_available():
+        return f"Qdrant is not running on {QDRANT_HOST}:{QDRANT_PORT}"
+    return None
+
+
+_LIVE_SKIP_REASON = _live_skip_reason()
+
+
+def _integration_config() -> EvalConfig:
+    """Конфиг только для integration-теста: имя не совпадает с боевым прогоном."""
+    return EvalConfig(chunkers=("integration-test",), chunk_size=64, overlap=8)
+
+
+def _assert_collection_empty(client, name: str) -> None:
+    """Guard: не удалять непустую коллекцию (инцидент E3-T3b).
+
+    Тест создаёт пустую коллекцию и вправе удалить только её. Если в
+    коллекции есть точки — значит имя пересеклось с боевой, и удаление
+    недопустимо: падаем с внятным сообщением, ничего не удаляя.
+    """
+    if not client.collection_exists(name):
+        return
+    points = int(client.count(collection_name=name, exact=True).count)
+    if points > 0:
+        raise AssertionError(
+            f"refusing to delete non-empty collection {name!r} "
+            f"({points} points); check the test collection name"
+        )
+
+
 class _FakeClient:
     """Минимальный клиент для offline-проверки cleanup-фильтра."""
 
-    def __init__(self, names: list[str]) -> None:
+    def __init__(
+        self, names: list[str], counts: dict[str, int] | None = None
+    ) -> None:
         self.names = list(names)
+        self.counts = dict(counts or {})
         self.deleted: list[str] = []
 
     def get_collections(self):
@@ -74,6 +117,9 @@ class _FakeClient:
 
     def collection_exists(self, name: str) -> bool:
         return name in self.names
+
+    def count(self, collection_name: str, exact: bool = False):
+        return SimpleNamespace(count=self.counts.get(collection_name, 0))
 
 
 @pytest.fixture()
@@ -172,6 +218,28 @@ def test_delete_eval_collections_rejects_non_canonical_name() -> None:
     with pytest.raises(ConfigurationError):
         delete_eval_collections(fake, name="rag_dev")
     assert fake.deleted == []
+
+
+def test_guard_refuses_to_delete_non_empty_collection() -> None:
+    name = _canonical("7")
+    fake = _FakeClient([name], counts={name: 5})
+
+    with pytest.raises(AssertionError, match="refusing to delete non-empty"):
+        _assert_collection_empty(fake, name)
+    assert fake.deleted == []
+    assert fake.names == [name]
+
+
+def test_guard_allows_empty_collection() -> None:
+    name = _canonical("8")
+    fake = _FakeClient([name])
+
+    _assert_collection_empty(fake, name)
+    assert fake.deleted == []
+
+
+def test_guard_ignores_missing_collection() -> None:
+    _assert_collection_empty(_FakeClient([]), _canonical("9"))
 
 
 # --- Клиент -----------------------------------------------------------------
@@ -356,22 +424,29 @@ def test_ensure_payload_indexes_requires_canonical_name(local_client) -> None:
 
 @pytest.mark.integration
 @pytest.mark.skipif(
-    not _qdrant_available(), reason="Qdrant is not running on 127.0.0.1:6333"
+    _LIVE_SKIP_REASON is not None, reason=_LIVE_SKIP_REASON or ""
 )
 def test_live_eval_collection_lifecycle() -> None:
     from rag_parser.core.config import Settings
     from rag_parser.infrastructure.vector_store.qdrant import QdrantVectorStore
 
+    dim = 8
     settings = Settings(
         QDRANT_MODE="server",
         QDRANT_URL=f"http://{QDRANT_HOST}:{QDRANT_PORT}",
         QDRANT_TIMEOUT_S=10,
+        EMBEDDING_DIM=dim,
     )
     client = build_eval_client(settings)
-    config = EvalConfig()
-    name = eval_collection_name(config, chunker="recursive")
+    config = _integration_config()
+    name = eval_collection_name(config, chunker="integration-test")
+    # Имя тестовой коллекции не должно совпадать с боевой (E3-T3b).
+    run_name = eval_collection_name(EvalConfig(), chunker="recursive")
+    assert name != run_name, (
+        "integration test must not reuse the run collection "
+        f"{run_name!r}"
+    )
     digest = name[len("rag_eval_"):]
-    dim = int(settings.EMBEDDING_DIM)
 
     def rag_dev_count() -> int | None:
         if not client.collection_exists("rag_dev"):
@@ -381,6 +456,7 @@ def test_live_eval_collection_lifecycle() -> None:
     before = rag_dev_count()
     try:
         # Чистый старт даже после упавшего предыдущего прогона.
+        _assert_collection_empty(client, name)
         delete_eval_collections(client, name=name)
 
         actual = ensure_eval_collection(
@@ -420,11 +496,15 @@ def test_live_eval_collection_lifecycle() -> None:
 
         assert rag_dev_count() == before
 
+        _assert_collection_empty(client, name)
         assert delete_eval_collections(client, name=name) == [name]
         assert client.collection_exists(name) is False
         assert rag_dev_count() == before
     finally:
-        # Живые тесты не оставляют за собой коллекций.
-        if client.collection_exists(name):
-            client.delete_collection(collection_name=name)
-        client.close()
+        # Живые тесты не оставляют за собой коллекций, но непустую не удаляют.
+        try:
+            if client.collection_exists(name):
+                _assert_collection_empty(client, name)
+                client.delete_collection(collection_name=name)
+        finally:
+            client.close()
