@@ -31,6 +31,9 @@ REQ-11, REQ-15, REQ-24, REQ-26).
         [--compare-run <run_id>] [--cleanup]
     python -m eval.cli parent-eval --run-id <run_id>
     python -m eval.cli report --run-id <run_id>
+    python -m eval.cli rubq subset [--raw DIR] [--out DIR] [--seed 42] \\
+        [--queries 200] [--passages 5000] [--split dev|test]
+    python -m eval.cli rubq check [--dir DIR]
 """
 
 from __future__ import annotations
@@ -68,6 +71,20 @@ def _default_results_dir() -> Path:
     from eval.config import EVAL_ROOT
 
     return EVAL_ROOT / "results"
+
+
+def _default_rubq_raw_dir() -> Path:
+    """Raw-файлы RuBQ 2.0 по умолчанию: ``eval/datasets/rubq2/raw``."""
+    from eval.config import EVAL_ROOT
+
+    return EVAL_ROOT / "datasets" / "rubq2" / "raw"
+
+
+def _default_rubq_dir() -> Path:
+    """Артефакты подвыборки RuBQ 2.0: ``eval/datasets/rubq2``."""
+    from eval.config import EVAL_ROOT
+
+    return EVAL_ROOT / "datasets" / "rubq2"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -469,6 +486,58 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="каталог артефактов E2 для «Слоя 1» "
         "(default: eval/datasets/local)",
+    )
+
+    rubq = subparsers.add_parser(
+        "rubq",
+        help="RuBQ 2.0: детерминированная подвыборка 200/5000 (research-08)",
+    )
+    rubq_sub = rubq.add_subparsers(dest="rubq_command", required=True)
+
+    rubq_subset = rubq_sub.add_parser(
+        "subset",
+        help="собрать passages/queries/qrels/subset_meta из локальных raw-файлов",
+    )
+    rubq_subset.add_argument(
+        "--raw",
+        type=Path,
+        default=None,
+        help="каталог raw RuBQ 2.0 (default: eval/datasets/rubq2/raw)",
+    )
+    rubq_subset.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="каталог артефактов (default: eval/datasets/rubq2)",
+    )
+    rubq_subset.add_argument(
+        "--seed", type=int, default=42, help="seed хеш-порядка (default: 42)"
+    )
+    rubq_subset.add_argument(
+        "--queries", type=int, default=200, help="целевое число запросов (default: 200)"
+    )
+    rubq_subset.add_argument(
+        "--passages",
+        type=int,
+        default=5000,
+        help="целевое число параграфов (default: 5000)",
+    )
+    rubq_subset.add_argument(
+        "--split",
+        choices=("dev", "test"),
+        default="dev",
+        help="split вопросов (default: dev; test — held-out)",
+    )
+
+    rubq_check = rubq_sub.add_parser(
+        "check",
+        help="пересчитать files_sha256/subset_sha256 и проверить инварианты",
+    )
+    rubq_check.add_argument(
+        "--dir",
+        type=Path,
+        default=None,
+        help="каталог артефактов (default: eval/datasets/rubq2)",
     )
     return parser
 
@@ -1277,6 +1346,90 @@ def _run_report(
     return EXIT_OK
 
 
+def _run_rubq_subset(
+    raw: Path | None,
+    out: Path | None,
+    *,
+    seed: int,
+    queries: int,
+    passages: int,
+    split: str,
+) -> int:
+    """Собирает детерминированную подвыборку RuBQ 2.0 (research-08 §4).
+
+    Сеть не используется: входы — локальные raw-файлы. В stdout попадают
+    только счётчики, хеши и время; тексты параграфов/вопросов не печатаются.
+    """
+    import time
+
+    from eval.io.jsonl import read_json
+    from eval.rubq.subset import build_subset
+    from eval.rubq.io import sha256_file, write_subset
+
+    raw_dir = Path(raw) if raw is not None else _default_rubq_raw_dir()
+    out_dir = Path(out) if out is not None else _default_rubq_dir()
+    paragraphs_path = raw_dir / "RuBQ_2.0_paragraphs.json"
+    questions_path = raw_dir / f"RuBQ_2.0_{split}.json"
+    paragraphs = read_json(paragraphs_path)
+    questions = read_json(questions_path)
+    if not isinstance(paragraphs, list):
+        raise ValueError("RuBQ_2.0_paragraphs.json must be a JSON array")
+    if not isinstance(questions, list):
+        raise ValueError(f"RuBQ_2.0_{split}.json must be a JSON array")
+
+    raw_files_sha256 = {
+        paragraphs_path.name: sha256_file(paragraphs_path),
+        questions_path.name: sha256_file(questions_path),
+    }
+    started = time.perf_counter()
+    result = build_subset(
+        paragraphs,
+        questions,
+        seed=seed,
+        split=split,
+        target_queries=queries,
+        target_passages=passages,
+    )
+    meta = write_subset(
+        out_dir,
+        paragraphs=paragraphs,
+        result=result,
+        raw_files_sha256=raw_files_sha256,
+        seed=seed,
+        split=split,
+        target_queries=queries,
+        target_passages=passages,
+    )
+    elapsed = time.perf_counter() - started
+    counts = meta["counts"]
+    print(
+        "eval rubq subset ok: "
+        f"queries={counts['queries']} passages={counts['passages']} "
+        f"gold={counts['gold_passages']} hard_negatives={counts['hard_negatives']} "
+        f"fillers={counts['fillers']} qrels={counts['qrels_rows']} "
+        f"subset_sha256={meta['hash']['subset_sha256']} "
+        f"elapsed={elapsed:.2f}s → {out_dir}"
+    )
+    return EXIT_OK
+
+
+def _run_rubq_check(directory: Path | None) -> int:
+    """Пересчитывает хеши и проверяет инварианты подвыборки RuBQ 2.0."""
+    from eval.rubq.load import verify_subset
+
+    target_dir = Path(directory) if directory is not None else _default_rubq_dir()
+    meta = verify_subset(target_dir)
+    counts = meta["counts"]
+    print(
+        "eval rubq check ok: "
+        f"queries={counts['queries']} passages={counts['passages']} "
+        f"gold={counts['gold_passages']} hard_negatives={counts['hard_negatives']} "
+        f"fillers={counts['fillers']} qrels={counts['qrels_rows']} "
+        f"subset_sha256={meta['hash']['subset_sha256']} → {target_dir}"
+    )
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Точка входа CLI; возвращает код процесса (0/2/3)."""
     from rag_parser.core.errors import (
@@ -1288,6 +1441,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     command = args.command
     if command == "collection":
         command = f"collection {args.collection_command}"
+    if command == "rubq":
+        command = f"rubq {args.rubq_command}"
     try:
         if args.command == "smoke":
             return _run_smoke(args.out)
@@ -1357,6 +1512,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 compare_run=args.compare_run,
                 cleanup=args.cleanup,
             )
+        if args.command == "rubq":
+            if args.rubq_command == "subset":
+                return _run_rubq_subset(
+                    args.raw,
+                    args.out,
+                    seed=args.seed,
+                    queries=args.queries,
+                    passages=args.passages,
+                    split=args.split,
+                )
+            if args.rubq_command == "check":
+                return _run_rubq_check(args.dir)
         if args.command == "parent-eval":
             return _run_parent_eval(
                 args.run_id,
