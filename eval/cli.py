@@ -1,11 +1,12 @@
 """CLI харнесса: ``smoke``, ``manifest``, ``extract``, ``chunk``,
-``validate-labels`` и ``sample-audit`` (REQ-1…REQ-5, REQ-15, REQ-26).
+``validate-labels``, ``sample-audit`` и ``collection`` (REQ-1…REQ-6,
+REQ-15, REQ-24, REQ-26).
 
 Модуль лёгкий: тяжёлый smoke-контур, обход корпуса, парсеры и чанкер
 импортируются только в обработчике команды, поэтому
 ``python -m eval.cli --help`` не поднимает провайдеров и не читает ``input/``.
 Коды возврата: ``0`` — прогон завершён (даже с ошибками документов, REQ-16),
-``2`` — ошибка прогона/аргументов.
+``2`` — ошибка прогона/аргументов/конфигурации, ``3`` — Qdrant недоступен.
 
 Примеры::
 
@@ -22,11 +23,15 @@
         [--profile labels_profile.json]
     python -m eval.cli sample-audit --labels eval/datasets/local/labels.jsonl \\
         --out eval/datasets/local/labels_audit.jsonl --seed 42
+    python -m eval.cli collection create --chunker recursive
+    python -m eval.cli collection verify --chunker recursive
+    python -m eval.cli collection delete --chunker recursive | --all
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -35,6 +40,7 @@ __all__ = ["main"]
 
 EXIT_OK = 0
 EXIT_FAILURE = 2
+EXIT_UNAVAILABLE = 3
 
 
 def _default_manifest_path() -> Path:
@@ -52,6 +58,8 @@ def _default_datasets_dir() -> Path:
 
 
 def _parser() -> argparse.ArgumentParser:
+    from eval.config import CHUNKERS
+
     parser = argparse.ArgumentParser(prog="python -m eval.cli")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -238,6 +246,59 @@ def _parser() -> argparse.ArgumentParser:
         type=float,
         default=0.10,
         help="доля выборки (default: 0.10)",
+    )
+
+    collection = subparsers.add_parser(
+        "collection",
+        help="жизненный цикл изолированной коллекции rag_eval_<config_hash>",
+    )
+    collection_sub = collection.add_subparsers(
+        dest="collection_command", required=True
+    )
+
+    collection_create = collection_sub.add_parser(
+        "create",
+        help="создать коллекцию (или идемпотентно верифицировать) и напечатать факты",
+    )
+    collection_create.add_argument(
+        "--chunker",
+        required=True,
+        choices=CHUNKERS,
+        help="конфиг чанкинга, входящий в config_hash",
+    )
+    collection_create.add_argument(
+        "--dim",
+        type=int,
+        default=None,
+        help="размерность dense-вектора (default: EMBEDDING_DIM)",
+    )
+
+    collection_verify = collection_sub.add_parser(
+        "verify",
+        help="JSON фактических параметров коллекции; exit 2 при расхождении",
+    )
+    collection_verify.add_argument(
+        "--chunker",
+        required=True,
+        choices=CHUNKERS,
+        help="конфиг чанкинга, входящий в config_hash",
+    )
+
+    collection_delete = collection_sub.add_parser(
+        "delete",
+        help="удалить только каноничные rag_eval_<64 hex> (rag_dev не трогается)",
+    )
+    delete_target = collection_delete.add_mutually_exclusive_group(required=True)
+    delete_target.add_argument(
+        "--chunker",
+        choices=CHUNKERS,
+        help="удалить коллекцию конкретного чанкера",
+    )
+    delete_target.add_argument(
+        "--all",
+        action="store_true",
+        dest="delete_all",
+        help="удалить все каноничные eval-коллекции",
     )
     return parser
 
@@ -518,9 +579,97 @@ def _run_sample_audit(
     return EXIT_OK
 
 
+def _settings():
+    """``Settings`` из ENV/``.env``: Qdrant-адрес, таймаут, ``EMBEDDING_DIM``."""
+    from rag_parser.core.config import Settings
+
+    return Settings()
+
+
+def _collection_name(chunker: str) -> tuple[object, str]:
+    """``EvalConfig`` и имя ``rag_eval_<config_hash>`` для чанкера."""
+    from eval.config import EvalConfig
+    from eval.store import eval_collection_name
+
+    config = EvalConfig()
+    return config, eval_collection_name(config, chunker=chunker)
+
+
+def _print_actuals(actual) -> None:
+    """Печатает фактические параметры коллекции JSON-ом (без секретов)."""
+    print(
+        json.dumps(
+            actual.to_dict(),
+            indent=2,
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    )
+
+
+def _run_collection_create(chunker: str, dim: int | None) -> int:
+    """Создаёт/идемпотентно верифицирует eval-коллекцию и печатает факты."""
+    from eval.store import EVAL_PREFIX, build_eval_client, ensure_eval_collection
+
+    settings = _settings()
+    client = build_eval_client(settings)
+    _, name = _collection_name(chunker)
+    dimension = int(dim) if dim is not None else int(settings.EMBEDDING_DIM)
+    actual = ensure_eval_collection(
+        client,
+        name,
+        dim=dimension,
+        config_hash=name[len(EVAL_PREFIX):],
+    )
+    print(f"eval collection create ok: {name}")
+    _print_actuals(actual)
+    return EXIT_OK
+
+
+def _run_collection_verify(chunker: str) -> int:
+    """Печатает JSON фактических параметров; расхождение → ``EXIT_FAILURE``."""
+    from eval.store import EVAL_PREFIX, build_eval_client, verify_eval_collection
+
+    settings = _settings()
+    client = build_eval_client(settings)
+    _, name = _collection_name(chunker)
+    actual = verify_eval_collection(
+        client,
+        name,
+        dim=int(settings.EMBEDDING_DIM),
+        config_hash=name[len(EVAL_PREFIX):],
+    )
+    _print_actuals(actual)
+    return EXIT_OK
+
+
+def _run_collection_delete(chunker: str | None, delete_all: bool) -> int:
+    """Удаляет одну каноничную коллекцию или все; ``rag_dev`` не трогается."""
+    from eval.store import build_eval_client, delete_eval_collections
+
+    client = build_eval_client(_settings())
+    name = None
+    if not delete_all:
+        _, name = _collection_name(chunker or "")
+    deleted = delete_eval_collections(client, name=name)
+    if deleted:
+        print("eval collection delete ok: " + ", ".join(deleted))
+    else:
+        print("eval collection delete: nothing to delete")
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Точка входа CLI; возвращает код процесса (0/2)."""
+    """Точка входа CLI; возвращает код процесса (0/2/3)."""
+    from rag_parser.core.errors import (
+        ConfigurationError,
+        VectorStoreUnavailableError,
+    )
+
     args = _parser().parse_args(argv)
+    command = args.command
+    if command == "collection":
+        command = f"collection {args.collection_command}"
     try:
         if args.command == "smoke":
             return _run_smoke(args.out)
@@ -561,9 +710,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seed=args.seed,
                 fraction=args.fraction,
             )
+        if args.command == "collection":
+            if args.collection_command == "create":
+                return _run_collection_create(args.chunker, args.dim)
+            if args.collection_command == "verify":
+                return _run_collection_verify(args.chunker)
+            if args.collection_command == "delete":
+                return _run_collection_delete(args.chunker, args.delete_all)
+    except VectorStoreUnavailableError as exc:
+        print(f"eval {command} unavailable: {exc}", file=sys.stderr)
+        return EXIT_UNAVAILABLE
+    except ConfigurationError as exc:
+        print(f"eval {command} config error: {exc}", file=sys.stderr)
+        return EXIT_FAILURE
     except Exception as exc:  # граница CLI: любой сбой прогона → код 2
         print(
-            f"eval {args.command} failed: {type(exc).__name__}: {exc}",
+            f"eval {command} failed: {type(exc).__name__}: {exc}",
             file=sys.stderr,
         )
         return EXIT_FAILURE

@@ -1,0 +1,45 @@
+"""Публичный API пакета ``eval.store``: клиент и lifecycle eval-коллекции.
+
+Подпакет импортирует ``qdrant_client``, поэтому ``eval/__init__.py`` его не
+реэкспортирует: offline-импорт ``eval`` остаётся лёгким (REQ-17, TECH-4).
+"""
+
+from __future__ import annotations
+
+from eval.store.client import build_eval_client, is_local_client, qdrant_call
+from eval.store.collection import (
+    DEFAULT_PREFETCH,
+    EVAL_COLLECTION_RE,
+    EVAL_PREFIX,
+    HNSW_EF_CONSTRUCT,
+    HNSW_M,
+    CollectionActuals,
+    create_eval_collection,
+    delete_eval_collections,
+    ensure_eval_collection,
+    ensure_payload_indexes,
+    eval_collection_name,
+    read_collection_actuals,
+    require_eval_name,
+    verify_eval_collection,
+)
+
+__all__ = [
+    "DEFAULT_PREFETCH",
+    "EVAL_COLLECTION_RE",
+    "EVAL_PREFIX",
+    "HNSW_EF_CONSTRUCT",
+    "HNSW_M",
+    "CollectionActuals",
+    "build_eval_client",
+    "create_eval_collection",
+    "delete_eval_collections",
+    "ensure_eval_collection",
+    "ensure_payload_indexes",
+    "eval_collection_name",
+    "is_local_client",
+    "qdrant_call",
+    "read_collection_actuals",
+    "require_eval_name",
+    "verify_eval_collection",
+]
