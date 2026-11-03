@@ -1,6 +1,6 @@
 """CLI харнесса: ``smoke``, ``manifest``, ``extract``, ``chunk``,
-``validate-labels``, ``sample-audit`` и ``collection`` (REQ-1…REQ-6,
-REQ-15, REQ-24, REQ-26).
+``validate-labels``, ``sample-audit``, ``collection`` и ``index`` (REQ-1…REQ-6,
+REQ-11, REQ-15, REQ-24, REQ-26).
 
 Модуль лёгкий: тяжёлый smoke-контур, обход корпуса, парсеры и чанкер
 импортируются только в обработчике команды, поэтому
@@ -26,6 +26,7 @@ REQ-15, REQ-24, REQ-26).
     python -m eval.cli collection create --chunker recursive
     python -m eval.cli collection verify --chunker recursive
     python -m eval.cli collection delete --chunker recursive | --all
+    python -m eval.cli index --chunker recursive [--rebuild-index] [--cleanup]
 """
 
 from __future__ import annotations
@@ -299,6 +300,45 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="delete_all",
         help="удалить все каноничные eval-коллекции",
+    )
+
+    index = subparsers.add_parser(
+        "index",
+        help="cold/warm индексация корпуса E2 в rag_eval_<config_hash>",
+    )
+    index.add_argument(
+        "--chunker",
+        required=True,
+        choices=CHUNKERS,
+        help="конфиг чанкинга (источник — chunks/<id>.<chunker>.json)",
+    )
+    index.add_argument(
+        "--rebuild-index",
+        action="store_true",
+        help="удалить каноничную коллекцию и проиндексировать заново",
+    )
+    index.add_argument(
+        "--cleanup",
+        action="store_true",
+        help="удалить коллекцию после успешной записи run.json",
+    )
+    index.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="manifest.json (default: eval/datasets/local/manifest.json)",
+    )
+    index.add_argument(
+        "--datasets",
+        type=Path,
+        default=None,
+        help="каталог extracted/, chunks/, failures.jsonl (default: eval/datasets/local)",
+    )
+    index.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="каталог результатов eval/results (default: eval/results)",
     )
     return parser
 
@@ -659,6 +699,78 @@ def _run_collection_delete(chunker: str | None, delete_all: bool) -> int:
     return EXIT_OK
 
 
+def _index_config(
+    manifest: Path | None, datasets: Path | None, out: Path | None
+):
+    """``EvalConfig`` с переопределёнными путями артефактов (не мутирует дефолт)."""
+    from eval.config import EvalConfig, EvalPaths
+
+    base = EvalConfig()
+    if manifest is None and datasets is None and out is None:
+        return base
+    paths = EvalPaths(
+        root=base.paths.root,
+        datasets=Path(datasets) if datasets is not None else base.paths.datasets,
+        results=Path(out) if out is not None else base.paths.results,
+    )
+    kwargs = {"paths": paths}
+    if manifest is not None:
+        kwargs["manifest_path"] = Path(manifest)
+    return EvalConfig(**kwargs)
+
+
+def _run_index(
+    chunker: str,
+    *,
+    rebuild: bool,
+    cleanup: bool,
+    manifest: Path | None,
+    datasets: Path | None,
+    out: Path | None,
+) -> int:
+    """Cold/warm индексация корпуса в изолированную eval-коллекцию (E3-T2)."""
+    from eval.config import config_hash
+    from eval.io.jsonl import read_json
+    from eval.runtime import set_offline_env
+    from eval.store import build_eval_client
+    from eval.store.index import index_corpus
+    from eval.store.stack import build_eval_stack
+
+    set_offline_env()
+    settings = _settings()
+    config = _index_config(manifest, datasets, out)
+    digest = config_hash(config, chunker=chunker)
+    collection = "rag_eval_" + digest
+    client = build_eval_client(settings)
+    stack = build_eval_stack(
+        settings, client=client, collection=collection, chunker=chunker
+    )
+    result = index_corpus(
+        config,
+        chunker=chunker,
+        stack=stack,
+        client=client,
+        collection=collection,
+        config_digest=digest,
+        manifest=read_json(config.manifest_path),
+        extracted_dir=config.paths.datasets / "extracted",
+        chunks_dir=config.paths.datasets / "chunks",
+        failures_path=config.paths.datasets / "failures.jsonl",
+        results_dir=config.paths.results,
+        rebuild=rebuild,
+        cleanup=cleanup,
+    )
+    print(
+        "eval index ok: "
+        f"cold={str(result.cold).lower()} indexed={result.indexed} "
+        f"chunks={result.run['chunks_total']} "
+        f"documents={result.run['documents_indexed']} "
+        f"duration_s={result.run['cold_duration_s']} "
+        f"collection={result.run['collection_name']} → {result.out_dir}"
+    )
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Точка входа CLI; возвращает код процесса (0/2/3)."""
     from rag_parser.core.errors import (
@@ -717,6 +829,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return _run_collection_verify(args.chunker)
             if args.collection_command == "delete":
                 return _run_collection_delete(args.chunker, args.delete_all)
+        if args.command == "index":
+            return _run_index(
+                args.chunker,
+                rebuild=args.rebuild_index,
+                cleanup=args.cleanup,
+                manifest=args.manifest,
+                datasets=args.datasets,
+                out=args.out,
+            )
     except VectorStoreUnavailableError as exc:
         print(f"eval {command} unavailable: {exc}", file=sys.stderr)
         return EXIT_UNAVAILABLE

@@ -23,6 +23,8 @@ from eval.store.collection import (
     require_eval_name,
     verify_eval_collection,
 )
+from eval.store.index import IndexRun, index_corpus, load_chunks
+from eval.store.stack import build_eval_stack
 
 __all__ = [
     "DEFAULT_PREFETCH",
@@ -31,13 +33,17 @@ __all__ = [
     "HNSW_EF_CONSTRUCT",
     "HNSW_M",
     "CollectionActuals",
+    "IndexRun",
     "build_eval_client",
+    "build_eval_stack",
     "create_eval_collection",
     "delete_eval_collections",
     "ensure_eval_collection",
     "ensure_payload_indexes",
     "eval_collection_name",
+    "index_corpus",
     "is_local_client",
+    "load_chunks",
     "qdrant_call",
     "read_collection_actuals",
     "require_eval_name",
