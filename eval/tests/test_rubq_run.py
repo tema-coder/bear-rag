@@ -549,6 +549,7 @@ def test_run_writes_artifacts_and_rubq_section(
     assert run["stage"] == "rubq"
     assert run["dataset"] == "rubq2"
     assert "metrics" not in run  # не смешивается с локальными метриками E3
+    assert run["peak_rss_mb"] > 0.0  # REQ-23: поле есть во всех run.json
     rubq = run["rubq"]
     assert rubq["collection"] == COLLECTION
     assert rubq["subset_sha256"] == SUBSET_SHA

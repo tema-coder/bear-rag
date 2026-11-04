@@ -438,6 +438,56 @@ def _parser() -> argparse.ArgumentParser:
         "(rag_dev и неканоничные имена не трогаются)",
     )
 
+    hnsw_ef = subparsers.add_parser(
+        "hnsw-ef",
+        help="абляция hnsw_ef 64/128 + baseline прямыми query_points "
+        "(не прод-путь, REQ-22)",
+    )
+    hnsw_ef.add_argument(
+        "--ef",
+        default="64,128",
+        metavar="LIST",
+        help="значения hnsw_ef через запятую; baseline (server default) "
+        "добавляется всегда (default: 64,128)",
+    )
+    hnsw_ef.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="взять первые N вопросов (smoke/отладка)",
+    )
+    hnsw_ef.add_argument(
+        "--chunker",
+        default="recursive",
+        choices=CHUNKERS,
+        help="конфиг чанкинга проиндексированной коллекции (default: recursive)",
+    )
+    hnsw_ef.add_argument(
+        "--index-run",
+        type=Path,
+        default=None,
+        help="каталог (или run.json) прогона индексации "
+        "(default: последний для чанкера)",
+    )
+    hnsw_ef.add_argument(
+        "--labels",
+        type=Path,
+        default=None,
+        help="labels.jsonl (default: eval/datasets/local/labels.jsonl)",
+    )
+    hnsw_ef.add_argument(
+        "--datasets",
+        type=Path,
+        default=None,
+        help="каталог chunks/ (default: eval/datasets/local)",
+    )
+    hnsw_ef.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="каталог результатов eval/results (default: eval/results)",
+    )
+
     parent_eval = subparsers.add_parser(
         "parent-eval",
         help="parent-метрики слоя 3 из готовых артефактов E3 (без поиска)",
@@ -1188,6 +1238,105 @@ def _run_retrieval(
     return EXIT_OK
 
 
+def _run_hnsw_ef(
+    efs: str,
+    *,
+    limit: int | None,
+    chunker: str,
+    index_run: Path | None,
+    labels: Path | None,
+    datasets: Path | None,
+    out: Path | None,
+) -> int:
+    """Абляция ``hnsw_ef`` 64/128 + baseline вне прод-пути (REQ-22, TECH-8).
+
+    Поиск идёт **прямыми** ``query_points`` с ``SearchParams(hnsw_ef=...)``;
+    ``SearchService`` не участвует. Коллекция E3 не меняется: только чтение.
+    """
+    from dataclasses import replace as dataclass_replace
+
+    from eval.errors import EvalDataError
+    from eval.harness.hnsw_ablation import run_hnsw_ablation
+    from eval.harness.retrieval import load_corpus_index, load_queries
+    from eval.io.jsonl import read_json
+    from eval.runtime import set_offline_env
+    from eval.store import build_eval_client
+    from eval.store.stack import build_eval_stack
+    from rag_parser.core.ports import RetrievalFilters
+
+    set_offline_env()
+    config = _index_config(None, datasets, out)
+    if labels is not None:
+        config = dataclass_replace(config, labels_path=Path(labels))
+
+    if index_run is None:
+        _, index_run_path, index_run_data = _find_index_run(
+            config.paths.results, chunker
+        )
+    else:
+        index_run_path = Path(index_run)
+        if index_run_path.is_dir():
+            index_run_path = index_run_path / "run.json"
+        index_run_data = read_json(index_run_path)
+        if not isinstance(index_run_data, Mapping):
+            raise EvalDataError("index run.json must be an object")
+    collection = str(index_run_data.get("collection_name") or "")
+    if not collection:
+        raise EvalDataError("index run.json is missing 'collection_name'")
+
+    values: list[int] = []
+    for part in str(efs).split(","):
+        item = part.strip()
+        if item:
+            values.append(int(item))
+
+    settings = _settings()
+    client = build_eval_client(settings)
+    try:
+        stack = build_eval_stack(
+            settings, client=client, collection=collection, chunker=chunker
+        )
+        filters = RetrievalFilters.scoped(
+            str(index_run_data["session_id"]),
+            str(index_run_data["tenant_id"]),
+            str(index_run_data["space_id"]),
+        )
+        queries = load_queries(config, limit=limit)
+        corpus_index = load_corpus_index(
+            config.paths.datasets / "chunks", chunker
+        )
+        result = run_hnsw_ablation(
+            config,
+            stack=stack,
+            client=client,
+            queries=queries,
+            corpus_index=corpus_index,
+            index_run=index_run_data,
+            filters=filters,
+            results_dir=config.paths.results,
+            collection=collection,
+            efs=values,
+        )
+    finally:
+        client.close()
+
+    parts: list[str] = []
+    for variant in result.variants:
+        parts.append(
+            f"{variant['label']} recall@10={variant['recall_10']:.3f} "
+            f"recall@20={variant['recall_20']:.3f} "
+            f"p95={variant['p95_search_ms']:.1f}ms"
+        )
+    print(
+        "eval hnsw-ef ok: "
+        f"run_id={result.run_id} not_prod_path=true "
+        f"queries={result.run['queries_total']} "
+        + " | ".join(parts)
+        + f" → {result.out_dir}"
+    )
+    return EXIT_OK
+
+
 def _run_parent_eval(
     run_id: str,
     *,
@@ -1366,8 +1515,17 @@ def _run_report(
         loaded = read_json(summary_path)
         if isinstance(loaded, Mapping):
             integrity_summary = loaded
+    hnsw_ablation: Mapping[str, Any] | None = None
+    hnsw_path = run_dir / "hnsw_ef.json"
+    if hnsw_path.is_file():
+        loaded_ablation = read_json(hnsw_path)
+        if isinstance(loaded_ablation, Mapping):
+            hnsw_ablation = loaded_ablation
     report = render_report(
-        run, title=f"Eval run {run_id}", integrity_summary=integrity_summary
+        run,
+        title=f"Eval run {run_id}",
+        integrity_summary=integrity_summary,
+        hnsw_ablation=hnsw_ablation,
     )
     target = run_dir / "report.md"
     target.write_text(report, encoding="utf-8", newline="\n")
@@ -1668,6 +1826,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out=args.out,
                 compare_run=args.compare_run,
                 cleanup=args.cleanup,
+            )
+        if args.command == "hnsw-ef":
+            return _run_hnsw_ef(
+                args.ef,
+                limit=args.limit,
+                chunker=args.chunker,
+                index_run=args.index_run,
+                labels=args.labels,
+                datasets=args.datasets,
+                out=args.out,
             )
         if args.command == "rubq":
             if args.rubq_command == "subset":

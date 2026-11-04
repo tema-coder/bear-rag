@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
 __all__ = ["NOT_RUN", "REQUIRED_SECTIONS", "render_report"]
@@ -22,6 +22,7 @@ REQUIRED_SECTIONS: Final[tuple[str, ...]] = (
     "Конфигурация",
     "Слой 1 — целостность",
     "Слой 2 — retrieval",
+    "Абляция `hnsw_ef` (не прод-путь)",
     "Слой 3 — достаточность контекста",
     "Реранк",
     "MIRACL",
@@ -153,6 +154,51 @@ def _retrieval_lines(run: Mapping[str, Any]) -> list[str]:
             return lines
     flat = run.get("retrieval") or {}
     return _metrics_table(flat if isinstance(flat, Mapping) else {})
+
+
+def _hnsw_ablation_lines(hnsw_ablation: Mapping[str, Any] | None) -> list[str]:
+    """Подсекция «Абляция ``hnsw_ef`` (не прод-путь)» (REQ-22, TECH-8).
+
+    Числа берутся из ``hnsw_ef.json`` как есть и **не** смешиваются с
+    основной таблицей retrieval. При отсутствии артефакта печатается явная
+    пометка, а не пустая таблица.
+    """
+    variants = (
+        hnsw_ablation.get("variants")
+        if isinstance(hnsw_ablation, Mapping)
+        else None
+    )
+    if (
+        not isinstance(variants, Sequence)
+        or isinstance(variants, (str, bytes))
+        or not variants
+    ):
+        return ["не выполнялось (абляция вне прод-пути)"]
+    lines = [
+        "**Не прод-путь (REQ-22):** прямые `query_points` с "
+        "`SearchParams(hnsw_ef=...)`, вне `SearchService`; числа не входят "
+        "в основную таблицу retrieval.",
+        "",
+        "| ef | not_prod_path | recall@10 | recall@20 | p50 search_ms | "
+        "p95 search_ms | samples |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for variant in variants:
+        if not isinstance(variant, Mapping):
+            continue
+        ef = variant.get("ef")
+        label = "server default" if ef is None else str(ef)
+        cells = [
+            label,
+            _number(variant.get("not_prod_path")),
+            _number(variant.get("recall_10")),
+            _number(variant.get("recall_20")),
+            _number(variant.get("p50_search_ms")),
+            _number(variant.get("p95_search_ms")),
+            _number(variant.get("samples")),
+        ]
+        lines.append("| " + " | ".join(cells) + " |")
+    return lines
 
 
 def _parent_mode_lines(run: Mapping[str, Any]) -> list[str]:
@@ -471,6 +517,7 @@ def render_report(
     *,
     title: str,
     integrity_summary: Mapping[str, Any] | None = None,
+    hnsw_ablation: Mapping[str, Any] | None = None,
 ) -> str:
     """Рендерит Markdown-отчёт со всеми секциями REQ-13.
 
@@ -479,6 +526,8 @@ def render_report(
         title: заголовок отчёта (обычно «Offline smoke …»).
         integrity_summary: содержимое ``integrity_summary.json`` (E2) для
             секции «Слой 1»; ``None`` — честная ссылка на артефакты E2.
+        hnsw_ablation: содержимое ``hnsw_ef.json`` (E4-T4) для отдельной
+            подсекции абляции; ``None`` — пометка «не выполнялось».
 
     Returns:
         Markdown-строка, завершённая переводом строки.
@@ -514,6 +563,9 @@ def render_report(
     sections["Конфигурация"] = config_lines
     sections["Слой 1 — целостность"] = _integrity_lines(run, integrity_summary)
     sections["Слой 2 — retrieval"] = _retrieval_lines(run)
+    sections["Абляция `hnsw_ef` (не прод-путь)"] = _hnsw_ablation_lines(
+        hnsw_ablation
+    )
     sections["Слой 3 — достаточность контекста"] = _parent_mode_lines(run)
     sections["Реранк"] = [NOT_RUN]
     sections["MIRACL"] = [NOT_RUN]

@@ -1432,6 +1432,7 @@ def run_rubq(
         .astimezone(timezone.utc)
         .isoformat(),
         "duration_s": round(duration_s, 3),
+        "peak_rss_mb": peak_rss_mb(),
         "rubq": {
             "subset_sha256": subset.subset_sha256,
             "collection": collection,
