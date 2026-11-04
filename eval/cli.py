@@ -604,6 +604,11 @@ def _parser() -> argparse.ArgumentParser:
         help="каталог артефактов E2 для «Слоя 1» "
         "(default: eval/datasets/local)",
     )
+    report.add_argument(
+        "--publish",
+        action="store_true",
+        help="опубликовать полный E4-отчёт в docs/eval/<date>-<run_id>.md",
+    )
 
     rubq = subparsers.add_parser(
         "rubq",
@@ -1691,13 +1696,170 @@ def _run_parent_eval(
     return EXIT_OK
 
 
-def _run_report(
-    run_id: str, *, results: Path | None, datasets: Path | None
-) -> int:
-    """Рендерит ``report.md`` из готовых артефактов прогона (E3-T4, REQ-13).
+def _latest_artifact(
+    results_dir: Path, filename: str
+) -> Mapping[str, Any] | None:
+    """Последний по ``run_id`` артефакт ``results/*/<filename>`` (только чтение).
 
-    Поиск, метрики и сеть не используются: входы — ``run.json`` и (опционально)
-    ``integrity_summary.json`` из E2.
+    ``run_id`` начинается с UTC-таймстампа, поэтому лексикографическая
+    сортировка каталогов даёт хронологический порядок без ``mtime``.
+    """
+    from eval.io.jsonl import read_json
+
+    for path in reversed(sorted(Path(results_dir).glob(f"*/{filename}"))):
+        try:
+            loaded = read_json(path)
+        except Exception as exc:  # битый артефакт не роняет отчёт
+            print(
+                f"eval report: skip {path}: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            continue
+        if isinstance(loaded, Mapping):
+            return loaded
+    return None
+
+
+def _latest_rubq(results_dir: Path) -> Mapping[str, Any] | None:
+    """``rubq``-секция последнего RuBQ-прогона (E4-T2).
+
+    Предпочитается cold-прогон (в нём есть стоимость индексации и
+    ``indexed``); warm-повтор той же подвыборки — fallback.
+    """
+    from eval.io.jsonl import read_json
+
+    candidates: list[Mapping[str, Any]] = []
+    for path in sorted(Path(results_dir).glob("*/run.json")):
+        try:
+            loaded = read_json(path)
+        except Exception:
+            continue
+        if isinstance(loaded, Mapping) and isinstance(loaded.get("rubq"), Mapping):
+            candidates.append(loaded["rubq"])
+    for rubq in reversed(candidates):
+        if rubq.get("cold") is True:
+            return rubq
+    return candidates[-1] if candidates else None
+
+
+def _read_failures(
+    run_dir: Path, datasets_dir: Path
+) -> tuple[Mapping[str, Any], ...] | None:
+    """Строки журнала ошибок: артефакт прогона + совпавшие строки корпуса E2.
+
+    Строки ``datasets/failures.jsonl`` без ``run_id`` относятся к E2 и в
+    отчёт прогона не подмешиваются, чтобы не приписать чужие ошибки.
+    """
+    from eval.io.jsonl import read_jsonl
+
+    run_id = run_dir.name
+    rows: list[Mapping[str, Any]] = []
+    run_journal = run_dir / "failures.jsonl"
+    if run_journal.is_file():
+        try:
+            rows.extend(read_jsonl(run_journal))
+        except Exception as exc:
+            print(
+                f"eval report: skip {run_journal}: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+    corpus_journal = datasets_dir / "failures.jsonl"
+    if corpus_journal.is_file():
+        try:
+            rows.extend(
+                row
+                for row in read_jsonl(corpus_journal)
+                if row.get("run_id") == run_id
+            )
+        except Exception as exc:
+            print(
+                f"eval report: skip {corpus_journal}: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+    return tuple(rows) or None
+
+
+def _local_ci95(
+    run_dir: Path,
+    datasets_dir: Path,
+    run: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], ...] | None:
+    """Bootstrap CI95 локальных метрик из ``per_query.jsonl`` (REQ-13).
+
+    ``None`` — нет журнала/эталонов/чанков; отчёт печатает «не выполнялось»,
+    а не падает.
+    """
+    from eval.io.jsonl import read_jsonl
+    from eval.report.ci import local_ci95
+
+    rows_path = run_dir / "per_query.jsonl"
+    labels_path = datasets_dir / "labels.jsonl"
+    chunks_dir = datasets_dir / "chunks"
+    chunker = run.get("chunker")
+    if (
+        not rows_path.is_file()
+        or not labels_path.is_file()
+        or not chunks_dir.is_dir()
+        or not isinstance(chunker, str)
+        or not chunker
+    ):
+        return None
+    try:
+        from eval.datasets.labels import load_labels
+        from eval.harness.parents import ParentIndex
+
+        rows = read_jsonl(rows_path)
+        question_ids = {
+            row.get("question_id")
+            for row in rows
+            if isinstance(row.get("question_id"), str)
+        }
+        accepted = tuple(
+            label
+            for label in load_labels(labels_path)
+            if label.judge_verdict == "accept"
+            and label.question_id in question_ids
+        )
+        if not accepted:
+            return None
+        parent_index = ParentIndex.from_chunks_dir(chunks_dir, chunker)
+        modes = [str(mode) for mode in (run.get("modes") or [])]
+        return local_ci95(
+            rows, accepted, parent_index, modes=modes or None
+        )
+    except Exception as exc:  # отчёт не должен падать из-за CI
+        print(
+            f"eval report: CI95 skipped: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return None
+
+
+def _report_date(run_id: str, run: Mapping[str, Any]) -> str:
+    """Дата отчёта: из UTC-префикса ``run_id``, иначе ``started_at``."""
+    prefix = run_id[:8]
+    if len(prefix) == 8 and prefix.isdigit():
+        return f"{prefix[:4]}-{prefix[4:6]}-{prefix[6:8]}"
+    started = run.get("started_at")
+    if isinstance(started, str) and len(started) >= 10:
+        return started[:10]
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def _run_report(
+    run_id: str,
+    *,
+    results: Path | None,
+    datasets: Path | None,
+    publish: bool = False,
+) -> int:
+    """Рендерит ``report.md`` и (по ``--publish``) полный отчёт E4 в docs.
+
+    Поиск, метрики и сеть не используются: входы — готовые артефакты
+    ``run.json``, ``hnsw_ef.json``, ``rerank.json``, ``rubq``-секция и
+    ``per_query.jsonl`` (для CI95).
     """
     from eval.io.jsonl import read_json
     from eval.report.markdown import render_report
@@ -1716,21 +1878,55 @@ def _run_report(
         loaded = read_json(summary_path)
         if isinstance(loaded, Mapping):
             integrity_summary = loaded
+
     hnsw_ablation: Mapping[str, Any] | None = None
     hnsw_path = run_dir / "hnsw_ef.json"
     if hnsw_path.is_file():
         loaded_ablation = read_json(hnsw_path)
         if isinstance(loaded_ablation, Mapping):
             hnsw_ablation = loaded_ablation
+    if hnsw_ablation is None:
+        hnsw_ablation = _latest_artifact(results_dir, "hnsw_ef.json")
+
+    rerank: Mapping[str, Any] | None = None
+    rerank_path = run_dir / "rerank.json"
+    if rerank_path.is_file():
+        loaded_rerank = read_json(rerank_path)
+        if isinstance(loaded_rerank, Mapping):
+            rerank = loaded_rerank
+    if rerank is None:
+        rerank = _latest_artifact(results_dir, "rerank.json")
+
+    rubq = _latest_rubq(results_dir)
+    failures = _read_failures(run_dir, datasets_dir)
+    ci95 = _local_ci95(run_dir, datasets_dir, run)
+
     report = render_report(
         run,
         title=f"Eval run {run_id}",
         integrity_summary=integrity_summary,
         hnsw_ablation=hnsw_ablation,
+        rubq=rubq,
+        rerank=rerank,
+        ci95=ci95,
+        failures=failures,
     )
     target = run_dir / "report.md"
     target.write_text(report, encoding="utf-8", newline="\n")
     print(f"eval report ok: run_id={run_id} → {target}")
+
+    if publish:
+        from eval.config import EVAL_ROOT
+
+        published = (
+            EVAL_ROOT.parent
+            / "docs"
+            / "eval"
+            / f"{_report_date(run_id, run)}-{run_id}.md"
+        )
+        published.parent.mkdir(parents=True, exist_ok=True)
+        published.write_text(report, encoding="utf-8", newline="\n")
+        print(f"eval report published: {published}")
     return EXIT_OK
 
 
@@ -2079,7 +2275,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         if args.command == "report":
             return _run_report(
-                args.run_id, results=args.results, datasets=args.datasets
+                args.run_id,
+                results=args.results,
+                datasets=args.datasets,
+                publish=args.publish,
             )
     except VectorStoreUnavailableError as exc:
         print(f"eval {command} unavailable: {exc}", file=sys.stderr)

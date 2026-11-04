@@ -1,8 +1,13 @@
 """Markdown-отчёт прогона: обязательные секции REQ-13 + «Воспроизводимость».
 
-Единственная точка форматирования: числа берутся из ``run.json`` и больше
-нигде не пересчитываются. Секции, которых в smoke нет (реранк, MIRACL),
-печатаются явной пометкой «не выполнялось (smoke)», а не исчезают.
+Единственная точка форматирования: числа берутся из артефактов прогона
+(``run.json``, ``rerank.json``, ``hnsw_ef.json``, ``rubq``-секция) и больше
+нигде не пересчитываются. Секции, которых нет в smoke (реранк, RuBQ 2.0,
+CI95), печатаются явной пометкой «не выполнялось», а не исчезают.
+
+Режим E4: :func:`render_report` принимает дополнительные артефакты
+(``rubq``, ``rerank``, ``ci95``, ``failures``) и рендерит полный отчёт
+REQ-13 для публикации в ``docs/eval/``.
 """
 
 from __future__ import annotations
@@ -10,10 +15,18 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
-__all__ = ["NOT_RUN", "REQUIRED_SECTIONS", "render_report"]
+__all__ = [
+    "NOT_RUN",
+    "NOT_RUN_ARTIFACT",
+    "REQUIRED_SECTIONS",
+    "render_report",
+]
 
 #: Текст-заглушка секции, которая в smoke не выполняется.
 NOT_RUN: Final[str] = "не выполнялось (smoke)"
+
+#: Текст-заглушка E4-секции, для которой не найден артефакт прогона.
+NOT_RUN_ARTIFACT: Final[str] = "не выполнялось (артефакт отсутствует)"
 
 #: Обязательные секции REQ-13 в порядке отчёта.
 REQUIRED_SECTIONS: Final[tuple[str, ...]] = (
@@ -25,6 +38,8 @@ REQUIRED_SECTIONS: Final[tuple[str, ...]] = (
     "Абляция `hnsw_ef` (не прод-путь)",
     "Слой 3 — достаточность контекста",
     "Реранк",
+    "RuBQ 2.0",
+    "CI 95%",
     "MIRACL",
     "Разбивка по форматам",
     "Ошибки",
@@ -71,8 +86,10 @@ def _versions_table(run: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def _environment_config(run: Mapping[str, Any]) -> list[str]:
-    """Блок «Окружение/конфиг»: параметры прогона и устройства (E3-T4)."""
+def _environment_config(
+    run: Mapping[str, Any], rubq: Mapping[str, Any] | None = None
+) -> list[str]:
+    """Блок «Окружение/конфиг»: параметры прогона, устройства и коллекции."""
     collection = run.get("collection") or {}
     ef_construct = run.get("ef_construct")
     if ef_construct is None and isinstance(collection, Mapping):
@@ -84,10 +101,13 @@ def _environment_config(run: Mapping[str, Any]) -> list[str]:
         "ef_construct",
         "hnsw_ef_source",
         "effective_ef",
+        "embedder_model",
         "embedding_device",
         "embedding_dtype",
+        "sparse_model",
         "sparse_device",
         "sparse_dtype",
+        "qdrant_server_version",
         "cold",
         "warm_duration_s",
         "peak_rss_mb",
@@ -106,6 +126,13 @@ def _environment_config(run: Mapping[str, Any]) -> list[str]:
             lines.append(f"| {name} | null |")
             continue
         lines.append(f"| {name} | {_number(value)} |")
+    if isinstance(rubq, Mapping) and rubq:
+        lines.extend(
+            [
+                f"| collection (RuBQ 2.0) | {_number(rubq.get('collection'))} |",
+                f"| subset_sha256 (RuBQ 2.0) | {_number(rubq.get('subset_sha256'))} |",
+            ]
+        )
     lines.append(
         "| hnsw_ef (примечание) | server default: search-time параметр не "
         "передаётся; effective_ef = max(ef_construct, prefetch) |"
@@ -201,6 +228,316 @@ def _hnsw_ablation_lines(hnsw_ablation: Mapping[str, Any] | None) -> list[str]:
     return lines
 
 
+def _rerank_lines(rerank: Mapping[str, Any] | None) -> list[str]:
+    """Секция «Реранк»: 9 точек 20/30/50 × повторы (REQ-10, AC-6).
+
+    Числа берутся из ``rerank.json`` (``table``/``by_candidate``/
+    ``budget_guard``) без пересчёта. Если артефакта нет — явная пометка.
+    """
+    if not isinstance(rerank, Mapping) or not rerank:
+        return [NOT_RUN_ARTIFACT]
+
+    reranker = rerank.get("reranker") or {}
+    lines = [
+        "**Модель:** "
+        f"`{_number(reranker.get('model_name'))}` "
+        f"({_number(reranker.get('provider'))}, "
+        f"{_number(reranker.get('device'))}/{_number(reranker.get('dtype'))}); "
+        f"top_k={_number(rerank.get('top_k'))}, "
+        f"prefetch={_number(rerank.get('prefetch'))}, "
+        f"вопросов={len(rerank.get('questions') or ())}.",
+        "",
+    ]
+
+    table = rerank.get("table")
+    if isinstance(table, Sequence) and not isinstance(table, (str, bytes)) and table:
+        lines.extend(
+            [
+                "| candidate | repeat | samples | rerank p50, ms | "
+                "rerank p95, ms | total p50, ms | total p95, ms | "
+                "nDCG@10 | Recall@10 | queries_failed |",
+                "|---|---|---|---|---|---|---|---|---|---|",
+            ]
+        )
+        for row in table:
+            if not isinstance(row, Mapping):
+                continue
+            cells = [
+                _number(row.get("candidate")),
+                _number(row.get("repeat")),
+                _number(row.get("samples")),
+                _number(row.get("rerank_p50_ms")),
+                _number(row.get("rerank_p95_ms")),
+                _number(row.get("total_p50_ms")),
+                _number(row.get("total_p95_ms")),
+                _number(row.get("ndcg_10")),
+                _number(row.get("recall_10")),
+                _number(row.get("queries_failed")),
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
+    else:
+        lines.extend(
+            [
+                "Таблица по повторам не найдена в артефакте; ниже только "
+                "агрегаты по кандидатам.",
+                "",
+            ]
+        )
+
+    aggregates = rerank.get("by_candidate")
+    if isinstance(aggregates, Sequence) and aggregates:
+        lines.extend(
+            [
+                "**Агрегаты по кандидатам:**",
+                "",
+                "| candidate | samples | rerank p50, ms | rerank p95, ms | "
+                "total p50, ms | total p95, ms | nDCG@10 | Recall@10 | "
+                "queries_failed |",
+                "|---|---|---|---|---|---|---|---|---|",
+            ]
+        )
+        for row in aggregates:
+            if not isinstance(row, Mapping):
+                continue
+            cells = [
+                _number(row.get("candidate")),
+                _number(row.get("samples")),
+                _number(row.get("rerank_p50_ms")),
+                _number(row.get("rerank_p95_ms")),
+                _number(row.get("total_p50_ms")),
+                _number(row.get("total_p95_ms")),
+                _number(row.get("ndcg_10")),
+                _number(row.get("recall_10")),
+                _number(row.get("queries_failed")),
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
+
+    budget = rerank.get("budget_guard")
+    if isinstance(budget, Mapping) and budget:
+        lines.extend(
+            [
+                "**Бюджет-гард:**",
+                "",
+                "| Параметр | Значение |",
+                "|---|---|",
+            ]
+        )
+        for key in (
+            "budget_minutes",
+            "first_repeat_seconds",
+            "forecast_minutes",
+            "repeats_requested",
+            "repeats_used",
+            "triggered",
+            "note",
+        ):
+            lines.append(f"| {key} | {_number(budget.get(key))} |")
+        requested = budget.get("repeats_requested")
+        used = budget.get("repeats_used")
+        if isinstance(used, int) and isinstance(requested, int) and used < requested:
+            lines.append(
+                f"> **Повторов: {used} из {requested}** — бюджет-гард "
+                "сократил прогон; таблица неполная, числа публикуются как есть."
+            )
+            if used == 2:
+                lines.append(
+                    "> **Пометка AC-6:** при 2 повторах вместо 3 устойчивость "
+                    "latency ниже; 9 точек не достигнуто."
+                )
+        lines.append("")
+
+    lines.append(f"- `peak_rss_mb` (реранк): {_format_rss(rerank.get('peak_rss_mb'))}")
+    lines.append(f"- `duration_s` (реранк): {_number(rerank.get('duration_s'))}")
+    return lines
+
+
+def _rubq_lines(rubq: Mapping[str, Any] | None) -> list[str]:
+    """Секция «RuBQ 2.0»: отдельный relative baseline (REQ-21, AC-7).
+
+    Числа не смешиваются с локальными метриками и не сравниваются с
+    официальным лидербордом: подвыборка 200/5000 фиксирована в
+    ``subset_sha256``.
+    """
+    if not isinstance(rubq, Mapping) or not rubq:
+        return [NOT_RUN_ARTIFACT]
+
+    queries = rubq.get("queries")
+    passages = rubq.get("passages")
+    lines = [
+        "> **relative baseline, subset** — не сравнивать с официальным "
+        "лидербордом RuBQ; числа получены на детерминированной подвыборке "
+        f"{_number(queries)} запросов / {_number(passages)} пассажей и **не** "
+        "смешиваются с локальными метриками.",
+        "",
+    ]
+
+    metrics = rubq.get("metrics") or {}
+    if isinstance(metrics, Mapping) and metrics:
+        lines.extend(
+            [
+                "| Метрика | Значение |",
+                "|---|---|",
+            ]
+        )
+        for key in (
+            "recall@10",
+            "recall@50",
+            "ndcg@10",
+            "mrr@10",
+            "hit_rate@50",
+        ):
+            if key in metrics:
+                lines.append(f"| {key} | {_number(metrics[key])} |")
+        lines.append("")
+
+    ci95 = rubq.get("ci95") or {}
+    if isinstance(ci95, Mapping) and ci95:
+        lines.extend(
+            [
+                "**CI 95% (percentile bootstrap):**",
+                "",
+                "| Метрика | value | lo 2.5% | hi 97.5% |",
+                "|---|---|---|---|",
+            ]
+        )
+        for key in ("recall@10", "recall@50", "ndcg@10", "mrr@10"):
+            bounds = ci95.get(key)
+            if not isinstance(bounds, Mapping):
+                continue
+            lines.append(
+                f"| {key} | {_number(bounds.get('value'))} | "
+                f"{_number(bounds.get('lo'))} | {_number(bounds.get('hi'))} |"
+            )
+        lines.append("")
+
+    lines.extend(
+        [
+            "| Параметр | Значение |",
+            "|---|---|",
+            f"| dataset | {_number(rubq.get('dataset') or 'rubq2')} |",
+            f"| queries | {_number(queries)} |",
+            f"| usable_queries | {_number(rubq.get('usable_queries'))} |",
+            f"| queries_failed | {_number(rubq.get('queries_failed'))} |",
+            f"| indexed | {_number(rubq.get('indexed'))} |",
+            f"| passages | {_number(passages)} |",
+            f"| subset_sha256 | {_number(rubq.get('subset_sha256'))} |",
+            f"| collection | {_number(rubq.get('collection'))} |",
+            f"| config_hash | {_number(rubq.get('config_hash'))} |",
+            f"| top_k | {_number(rubq.get('top_k'))} |",
+            f"| prefetch | {_number(rubq.get('prefetch'))} |",
+            f"| embedder_model | {_number(rubq.get('embedder_model'))} |",
+            f"| cold | {_number(rubq.get('cold'))} |",
+            f"| cold_duration_s | {_number(rubq.get('cold_duration_s'))} |",
+            f"| warm_duration_s | {_number(rubq.get('warm_duration_s'))} |",
+            f"| peak_rss_mb | {_format_rss(rubq.get('peak_rss_mb'))} |",
+            f"| note | {_number(rubq.get('note'))} |",
+        ]
+    )
+    return lines
+
+
+def _ci_lines(ci95: Sequence[Mapping[str, Any]] | None) -> list[str]:
+    """Секция «CI 95%»: bootstrap-интервалы локальных метрик (REQ-13).
+
+    ``value`` — macro-среднее per-query значений, совпадает с ``run.json``;
+    ``lo``/``hi`` — percentile bootstrap (paired, seed=42).
+    """
+    if not ci95:
+        return [NOT_RUN_ARTIFACT]
+    lines = [
+        "Paired percentile bootstrap (`n=1000`, `seed=42`) по per-query "
+        "значениям; `mean` совпадает с macro-средним `run.json`.",
+        "",
+        "| mode | Метрика | mean | lo 2.5% | hi 97.5% | n |",
+        "|---|---|---|---|---|---|",
+    ]
+    for row in ci95:
+        if not isinstance(row, Mapping):
+            continue
+        lines.append(
+            f"| {_number(row.get('mode'))} | {_number(row.get('metric'))} | "
+            f"{_number(row.get('value'))} | {_number(row.get('lo'))} | "
+            f"{_number(row.get('hi'))} | {_number(row.get('n'))} |"
+        )
+    return lines
+
+
+def _cost_lines(
+    run: Mapping[str, Any],
+    *,
+    rubq: Mapping[str, Any] | None = None,
+    rerank: Mapping[str, Any] | None = None,
+    hnsw_ablation: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Секция «Стоимость»: cold/warm, RSS и время фаз (REQ-13)."""
+    lines = ["| Параметр | Значение |", "|---|---|"]
+    cold = run.get("cold")
+    lines.append(f"| cold | {_number(cold)} |")
+    lines.append(f"| duration_s | {_number(run.get('duration_s'))} |")
+    lines.append(f"| warm_duration_s | {_number(run.get('warm_duration_s'))} |")
+    lines.append(f"| peak_rss_mb | {_format_rss(run.get('peak_rss_mb'))} |")
+    lines.append(f"| Пик RSS, МБ | {_format_rss(run.get('peak_rss_mb'))} |")
+
+    durations = run.get("durations_ms") or {}
+    if isinstance(durations, Mapping) and durations:
+        lines.extend(["", "**Время фаз, мс:**", "", "| Фаза | мс |", "|---|---|"])
+        for key in sorted(durations):
+            lines.append(f"| {key} | {_number(durations[key])} |")
+
+    latency = run.get("latency") or {}
+    if isinstance(latency, Mapping) and latency:
+        lines.extend(
+            [
+                "",
+                "**Latency по режимам:**",
+                "",
+                "| mode | samples | embedding p50 | search p50 | rerank p50 | "
+                "total p50 | total p95 | total max |",
+                "|---|---|---|---|---|---|---|---|",
+            ]
+        )
+        for mode in sorted(latency):
+            values = latency[mode]
+            if not isinstance(values, Mapping):
+                continue
+            cells = [
+                str(mode),
+                _number(values.get("samples")),
+                _number(values.get("embedding_p50_ms")),
+                _number(values.get("search_p50_ms")),
+                _number(values.get("rerank_p50_ms")),
+                _number(values.get("total_p50_ms")),
+                _number(values.get("total_p95_ms")),
+                _number(values.get("total_max_ms")),
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
+
+    artifact_rss = [
+        (label, artifact.get("peak_rss_mb"))
+        for label, artifact in (
+            ("RuBQ 2.0", rubq),
+            ("реранк", rerank),
+            ("hnsw_ef", hnsw_ablation),
+        )
+        if isinstance(artifact, Mapping) and artifact.get("peak_rss_mb") is not None
+    ]
+    if artifact_rss:
+        lines.extend(
+            [
+                "",
+                "**Пик RSS по артефактам:**",
+                "",
+                "| Артефакт | peak_rss_mb |",
+                "|---|---|",
+            ]
+        )
+        for label, value in artifact_rss:
+            lines.append(f"| {label} | {_format_rss(value)} |")
+    return lines
+
+
 def _parent_mode_lines(run: Mapping[str, Any]) -> list[str]:
     """Секция «Слой 3»: ParentRecall/AnswerContainment по режимам (REQ-9)."""
     parent = run.get("metrics", {}).get("parent") if isinstance(
@@ -277,21 +614,60 @@ def _parent_mode_lines(run: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def _failure_lines(run: Mapping[str, Any]) -> list[str]:
-    """Секция «Ошибки»: счётчики по стадиям и ссылка на журнал (REQ-16)."""
+def _failure_lines(
+    run: Mapping[str, Any],
+    failures: Sequence[Mapping[str, Any]] | None = None,
+) -> list[str]:
+    """Секция «Ошибки»: счётчики по стадиям и журнал (REQ-16).
+
+    ``run.json`` даёт ``failed_by_stage``; ``failures`` (строки
+    ``failures.jsonl``) уточняют тип ошибки. Текст сообщения обрезается до
+    200 символов: полные тексты документов в отчёт не попадают.
+    """
     failed_by_stage = run.get("failed_by_stage")
-    failures = run.get("failures") or []
+    raw_failures = failures if failures is not None else run.get("failures") or ()
+    journal = [row for row in raw_failures if isinstance(row, Mapping)]
+    plain = [row for row in raw_failures if not isinstance(row, Mapping)]
     if isinstance(failed_by_stage, Mapping) and failed_by_stage:
         lines = ["| Стадия | failed |", "|---|---|"]
         for stage in sorted(failed_by_stage):
             lines.append(f"| {stage} | {_number(failed_by_stage[stage])} |")
         lines.extend(["", "Источник: [failures.jsonl](failures.jsonl)."])
-    elif failures:
-        lines = ["| # | Ошибка |", "|---|---|"]
-        for index, failure in enumerate(failures, start=1):
-            lines.append(f"| {index} | {_number(failure)} |")
+    elif journal:
+        lines = ["| Стадия | Ошибок |", "|---|---|"]
+        counts: dict[str, int] = {}
+        for row in journal:
+            stage = str(row.get("stage") or "unknown")
+            counts[stage] = counts.get(stage, 0) + 1
+        for stage in sorted(counts):
+            lines.append(f"| {stage} | {counts[stage]} |")
     else:
         lines = ["Ошибок нет (`failures=[]`)."]
+
+    if plain:
+        lines = ["| # | Ошибка |", "|---|---|"]
+        for index, failure in enumerate(plain, start=1):
+            lines.append(f"| {index} | {_number(failure)} |")
+
+    if journal:
+        lines.extend(
+            [
+                "",
+                "**Детали (первые 10):**",
+                "",
+                "| # | stage | error_type | message |",
+                "|---|---|---|---|",
+            ]
+        )
+        for index, row in enumerate(journal[:10], start=1):
+            message = str(row.get("message") or "")
+            if len(message) > 200:
+                message = message[:197] + "..."
+            message = message.replace("|", "\\|").replace("\n", " ")
+            lines.append(
+                f"| {index} | {_number(row.get('stage'))} | "
+                f"{_number(row.get('error_type'))} | {message} |"
+            )
     return lines
 
 
@@ -448,11 +824,18 @@ def _integrity_lines(
     ]
 
 
-def _validity_lines(run: Mapping[str, Any]) -> list[str]:
+def _validity_lines(
+    run: Mapping[str, Any],
+    *,
+    rubq: Mapping[str, Any] | None = None,
+    rerank: Mapping[str, Any] | None = None,
+    hnsw_ablation: Mapping[str, Any] | None = None,
+) -> list[str]:
     """Секция «Угрозы валидности» из фактов ``run.json`` (REQ-13).
 
     Stub-прогон сохраняет прежний текст smoke-угроз; боевой прогон получает
-    угрозы из модели/устройства/корпуса/коллекции этого прогона.
+    угрозы из модели/устройства/корпуса/коллекции этого прогона плюс
+    фиксированные RISK-1/2/5/6/8/13 (по фактам артефактов) и F-03.
     """
     model = str(run.get("embedder_model") or "")
     if not model or model.startswith("stub"):
@@ -505,10 +888,94 @@ def _validity_lines(run: Mapping[str, Any]) -> list[str]:
     ]
     if run.get("embedder_revision") is None or run.get("sparse_revision") is None:
         lines.append(
-            "- Ревизии весов не зафиксированы (`embedder_revision`/"
-            "`sparse_revision` = null): подмена весов на HF не изменит "
-            "`config_hash` (F-03, принятый риск E3)."
+            "- **F-03 (ревизии `null`):** `embedder_revision`/"
+            "`sparse_revision` = null — подмена весов на HF не изменит "
+            "`config_hash`; исправление требует переиндексации."
         )
+
+    lines.extend(_risk_lines(run, rubq=rubq, rerank=rerank, hnsw_ablation=hnsw_ablation))
+    return lines
+
+
+def _risk_lines(
+    run: Mapping[str, Any],
+    *,
+    rubq: Mapping[str, Any] | None = None,
+    rerank: Mapping[str, Any] | None = None,
+    hnsw_ablation: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Фиксированные RISK-1/2/5/6/8/13 с фактами артефактов (REQ-13)."""
+    cold = "cold" if run.get("cold") is True else (
+        "warm" if run.get("cold") is False else "н/д"
+    )
+    lines = [
+        f"- **RISK-1 (cold-индексация):** прогон {cold}, "
+        f"`duration_s`={_number(run.get('duration_s'))}; корпус "
+        f"{_number(run.get('documents'))} документов не сокращался — при "
+        "замене на многотомный скан стоимость растёт линейно.",
+    ]
+
+    if isinstance(rerank, Mapping) and rerank:
+        budget = rerank.get("budget_guard") or {}
+        lines.append(
+            "- **RISK-2 (latency реранка):** бюджет-гард "
+            f"`triggered`={_number(budget.get('triggered'))}, "
+            f"повторов {_number(budget.get('repeats_used'))}/"
+            f"{_number(budget.get('repeats_requested'))}; latency публикуется "
+            "как есть, даже при выходе за NFR."
+        )
+    else:
+        lines.append(
+            "- **RISK-2 (latency реранка):** реранк не выполнялся, "
+            "latency-риск не измерен."
+        )
+
+    if isinstance(rubq, Mapping) and rubq:
+        lines.append(
+            "- **RISK-5 (подвыборка RuBQ):** "
+            f"{_number(rubq.get('queries'))} запросов / "
+            f"{_number(rubq.get('passages'))} пассажей — relative baseline, "
+            "subset; не смешивается с локальными метриками и лидербордом."
+        )
+    else:
+        lines.append(
+            "- **RISK-5 (подвыборка RuBQ):** RuBQ 2.0 не выполнялся; "
+            "внешняя подвыборка в отчёте отсутствует."
+        )
+
+    variants = (
+        hnsw_ablation.get("variants") if isinstance(hnsw_ablation, Mapping) else None
+    )
+    ef_text = "абляция не выполнялась"
+    if isinstance(variants, Sequence) and not isinstance(variants, (str, bytes)):
+        efs = [
+            "default" if variant.get("ef") is None else str(variant.get("ef"))
+            for variant in variants
+            if isinstance(variant, Mapping)
+        ]
+        ef_text = "точки " + ", ".join(efs) if efs else ef_text
+    lines.append(
+        "- **RISK-6 (HNSW приближённый):** `hnsw_ef` = null (server default), "
+        f"`ef_construct`={_number(run.get('ef_construct'))}; {ef_text} — "
+        "флуктуации возможны, стабильность проверяется повторным прогоном."
+    )
+
+    rss = [
+        f"local={_format_rss(run.get('peak_rss_mb'))}",
+    ]
+    for label, artifact in (("rubq", rubq), ("rerank", rerank), ("hnsw_ef", hnsw_ablation)):
+        if isinstance(artifact, Mapping) and artifact.get("peak_rss_mb") is not None:
+            rss.append(f"{label}={_format_rss(artifact.get('peak_rss_mb'))}")
+    lines.append(
+        "- **RISK-8 (OOM):** `peak_rss_mb`: " + ", ".join(rss) + "; фазы "
+        "последовательные, guard по RSS."
+    )
+
+    lines.append(
+        "- **RISK-13 (связанные форматы):** `doc`/`odt`/`rtf` содержат один "
+        "логический документ (research-04); разбивка по форматам — "
+        "направление, а не вывод «формат X лучше»."
+    )
     return lines
 
 
@@ -518,16 +985,25 @@ def render_report(
     title: str,
     integrity_summary: Mapping[str, Any] | None = None,
     hnsw_ablation: Mapping[str, Any] | None = None,
+    rubq: Mapping[str, Any] | None = None,
+    rerank: Mapping[str, Any] | None = None,
+    ci95: Sequence[Mapping[str, Any]] | None = None,
+    failures: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Рендерит Markdown-отчёт со всеми секциями REQ-13.
 
     Args:
         run: содержимое ``run.json`` (mapping; не мутируется).
-        title: заголовок отчёта (обычно «Offline smoke …»).
+        title: заголовок отчёта (обычно «Eval run …»).
         integrity_summary: содержимое ``integrity_summary.json`` (E2) для
             секции «Слой 1»; ``None`` — честная ссылка на артефакты E2.
         hnsw_ablation: содержимое ``hnsw_ef.json`` (E4-T4) для отдельной
             подсекции абляции; ``None`` — пометка «не выполнялось».
+        rubq: ``rubq``-секция ``run.json`` baseline (E4-T2); ``None`` —
+            пометка «не выполнялось». Не смешивается с локальными метриками.
+        rerank: содержимое ``rerank.json`` (E4-T3): 9 точек, бюджет-гард.
+        ci95: строки bootstrap CI локальных метрик (:mod:`eval.report.ci`).
+        failures: строки ``failures.jsonl`` для секции «Ошибки».
 
     Returns:
         Markdown-строка, завершённая переводом строки.
@@ -535,12 +1011,13 @@ def render_report(
     if not isinstance(run, Mapping):
         raise TypeError(f"run must be a Mapping; got {type(run).__name__}")
 
-    durations = run.get("durations_ms") or {}
     configuration = run.get("configuration") or {}
 
     sections: dict[str, list[str]] = {}
 
-    sections["Окружение"] = _versions_table(run) + [""] + _environment_config(run)
+    sections["Окружение"] = (
+        _versions_table(run) + [""] + _environment_config(run, rubq)
+    )
     sections["Корпус"] = [
         "| Параметр | Значение |",
         "|---|---|",
@@ -556,6 +1033,25 @@ def render_report(
         f"| config_hash | {_number(run.get('config_hash'))} |",
         f"| seed | {_number(run.get('seed'))} |",
     ]
+    for key in (
+        "chunker",
+        "modes",
+        "top_k",
+        "prefetch",
+        "rrf_k",
+        "use_rerank",
+        "index_run_id",
+        "collection_name",
+        "session_id",
+        "space_id",
+        "tenant_id",
+    ):
+        value = run.get(key)
+        if value is None:
+            continue
+        if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            value = ", ".join(str(item) for item in value)
+        config_lines.append(f"| {key} | {_number(value)} |")
     for key in sorted(configuration):
         config_lines.append(
             f"| {key} | {_number(configuration[key])} |"
@@ -567,19 +1063,26 @@ def render_report(
         hnsw_ablation
     )
     sections["Слой 3 — достаточность контекста"] = _parent_mode_lines(run)
-    sections["Реранк"] = [NOT_RUN]
-    sections["MIRACL"] = [NOT_RUN]
-    sections["Разбивка по форматам"] = _by_format_lines(run)
-    sections["Ошибки"] = _failure_lines(run)
-    cost_lines = ["| Параметр | Значение |", "|---|---|"]
-    for key in sorted(durations):
-        cost_lines.append(f"| {key} | {_number(durations[key])} |")
-    cost_lines.append(
-        f"| Пик RSS, МБ | {_format_rss(run.get('peak_rss_mb'))} |"
+    sections["Реранк"] = _rerank_lines(rerank)
+    sections["RuBQ 2.0"] = _rubq_lines(rubq)
+    sections["CI 95%"] = _ci_lines(ci95)
+    sections["MIRACL"] = (
+        [
+            "не выполнялось: внешний baseline E4 — RuBQ 2.0 "
+            "(см. отдельную секцию); MIRACL в этой итерации не запускался."
+        ]
+        if isinstance(rubq, Mapping) and rubq
+        else [NOT_RUN]
     )
-    sections["Стоимость"] = cost_lines
+    sections["Разбивка по форматам"] = _by_format_lines(run)
+    sections["Ошибки"] = _failure_lines(run, failures)
+    sections["Стоимость"] = _cost_lines(
+        run, rubq=rubq, rerank=rerank, hnsw_ablation=hnsw_ablation
+    )
     sections["Воспроизводимость"] = _reproducibility_lines(run)
-    sections["Угрозы валидности"] = _validity_lines(run)
+    sections["Угрозы валидности"] = _validity_lines(
+        run, rubq=rubq, rerank=rerank, hnsw_ablation=hnsw_ablation
+    )
 
     lines = [f"# {title}", ""]
     for name in REQUIRED_SECTIONS:
