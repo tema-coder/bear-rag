@@ -11,6 +11,7 @@ from eval.store.collection import (
     DEFAULT_PREFETCH,
     EVAL_COLLECTION_RE,
     EVAL_PREFIX,
+    EVAL_RUBQ_RE,
     HNSW_EF_CONSTRUCT,
     HNSW_M,
     CollectionActuals,
@@ -21,6 +22,7 @@ from eval.store.collection import (
     eval_collection_name,
     read_collection_actuals,
     require_eval_name,
+    rubq_collection_name,
     verify_eval_collection,
 )
 from eval.store.index import IndexRun, index_corpus, load_chunks
@@ -36,6 +38,7 @@ __all__ = [
     "DEFAULT_PREFETCH",
     "EVAL_COLLECTION_RE",
     "EVAL_PREFIX",
+    "EVAL_RUBQ_RE",
     "HNSW_EF_CONSTRUCT",
     "HNSW_M",
     "RAG_DEV_COLLECTION",
@@ -57,5 +60,6 @@ __all__ = [
     "rag_dev_count",
     "read_collection_actuals",
     "require_eval_name",
+    "rubq_collection_name",
     "verify_eval_collection",
 ]

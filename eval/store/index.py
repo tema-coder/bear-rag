@@ -410,13 +410,20 @@ def _dense_runtime(stack: EvalStack) -> tuple[str, str, int | None, str | None]:
     return device, dtype, info.dimension, info.revision
 
 
-def _collection_scope(config_digest: str) -> str:
+def _collection_scope(
+    config_digest: str, *, session_id: str | None = None
+) -> str:
     """Стабильный ``session_id`` прогона из ``config_hash``.
 
     Не зависит от времени: warm-повтор и retrieval обязаны читать те же точки
     (``point.id = uuid5(scope + chunk_id)``). Значение записывается в
-    ``run.json`` для E3-T3.
+    ``run.json`` для E3-T3. Внешний baseline (RuBQ) передаёт свой
+    ``session_id`` явно (``eval-rubq``), E3 оставляет вывод из хеша.
     """
+    if session_id is not None:
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise EvalConfigError("session_id must be a non-empty string")
+        return session_id
     return f"eval-{config_digest[:16]}"
 
 
@@ -505,6 +512,9 @@ def index_corpus(
     rebuild: bool = False,
     cleanup: bool = False,
     run_id: str | None = None,
+    session_id: str | None = None,
+    tenant_id: str | None = None,
+    space_id: str | None = None,
 ) -> IndexRun:
     """Индексирует ok-документы корпуса в eval-коллекцию (cold/warm).
 
@@ -525,6 +535,11 @@ def index_corpus(
         rebuild: удалить каноничную коллекцию и проиндексировать заново.
         cleanup: удалить коллекцию после успешной записи ``run.json``.
         run_id: готовый идентификатор прогона; ``None`` — из текущего UTC.
+        session_id: явный ``session_id`` payload/скоупа; ``None`` —
+            ``eval-<hash[:16]>`` (прежнее поведение E3).
+        tenant_id: явный ``tenant_id``; ``None`` — из ``Settings``. Должен
+            совпадать с ``stack.settings`` (payload пишет ``IndexDocumentService``).
+        space_id: явный ``space_id``; ``None`` — из ``Settings``.
 
     Returns:
         :class:`IndexRun` с путём ``run.json`` и фактическими параметрами.
@@ -550,9 +565,24 @@ def index_corpus(
 
     documents = _manifest_documents(manifest)
     settings = stack.settings
-    tenant_id = str(settings.DEFAULT_TENANT_ID)
-    space_id = str(settings.DEFAULT_SPACE_ID)
-    session_id = _collection_scope(config_digest)
+    tenant_id = (
+        str(tenant_id)
+        if tenant_id is not None
+        else str(settings.DEFAULT_TENANT_ID)
+    )
+    space_id = (
+        str(space_id) if space_id is not None else str(settings.DEFAULT_SPACE_ID)
+    )
+    if tenant_id != str(settings.DEFAULT_TENANT_ID) or space_id != str(
+        settings.DEFAULT_SPACE_ID
+    ):
+        # payload пишет IndexDocumentService из Settings; расхождение дало бы
+        # точки в чужом скоупе, поэтому это ошибка конфигурации, а не флаг.
+        raise ConfigurationError(
+            "tenant_id/space_id must match stack settings; "
+            "build the stack with the same scope"
+        )
+    session_id = _collection_scope(config_digest, session_id=session_id)
     dim = int(stack.embedding.dimension)
     effective_run_id = run_id or make_run_id(
         datetime.now(timezone.utc), config_digest

@@ -41,6 +41,7 @@ __all__ = [
     "DEFAULT_PREFETCH",
     "EVAL_COLLECTION_RE",
     "EVAL_PREFIX",
+    "EVAL_RUBQ_RE",
     "HNSW_EF_CONSTRUCT",
     "HNSW_M",
     "CollectionActuals",
@@ -51,6 +52,7 @@ __all__ = [
     "eval_collection_name",
     "read_collection_actuals",
     "require_eval_name",
+    "rubq_collection_name",
     "verify_eval_collection",
 ]
 
@@ -63,6 +65,13 @@ HNSW_EF_CONSTRUCT: Final[int] = 100
 #: Префикс и строгий шаблон имени: ``rag_eval_`` + полный sha256 (64 hex).
 EVAL_PREFIX: Final[str] = "rag_eval_"
 EVAL_COLLECTION_RE: Final[re.Pattern[str]] = re.compile(r"^rag_eval_[0-9a-f]{64}$")
+
+#: Изолированная коллекция внешнего baseline: ``rag_eval_rubq_<c8>_<s8>``.
+#: Второй суффикс — ``subset_sha256[:8]``: без него RuBQ и локальный прогон
+#: совпали бы по ``config_hash`` (REQ-12, AC-8, research-08 §7.1).
+EVAL_RUBQ_RE: Final[re.Pattern[str]] = re.compile(
+    r"^rag_eval_rubq_[0-9a-f]{8}_[0-9a-f]{8}$"
+)
 
 #: ``prefetch`` прогона по умолчанию (совпадает с ``EvalConfig.prefetch``).
 DEFAULT_PREFETCH: Final[int] = 50
@@ -124,24 +133,81 @@ def _enum_value(value: Any) -> Any:
     return getattr(value, "value", value)
 
 
-def eval_collection_name(config: Any, *, chunker: str) -> str:
-    """``rag_eval_<config_hash>`` для конкретного чанкера (REQ-6, REQ-11).
+def _is_eval_name(name: object) -> bool:
+    """``True`` для одного из двух каноничных шаблонов eval-коллекции."""
+    if not isinstance(name, str):
+        return False
+    return bool(
+        EVAL_COLLECTION_RE.fullmatch(name) or EVAL_RUBQ_RE.fullmatch(name)
+    )
+
+
+def rubq_collection_name(config_digest: str, subset_sha256: str) -> str:
+    """``rag_eval_rubq_<config_hash[:8]>_<subset_sha256[:8]>`` (research-08 §7.1).
+
+    Args:
+        config_digest: полный SHA-256 конфига (REQ-11).
+        subset_sha256: канонический хеш подвыборки RuBQ 2.0.
 
     Raises:
-        ConfigurationError: ``chunker`` пустой/не строка.
+        ConfigurationError: хеши не 64-hex.
+    """
+    for value, name in (
+        (config_digest, "config_hash"),
+        (subset_sha256, "subset_sha256"),
+    ):
+        text = str(value or "").strip().lower()
+        if len(text) != 64 or any(char not in "0123456789abcdef" for char in text):
+            raise ConfigurationError(f"{name} must be a 64-char hex digest")
+    return (
+        f"{EVAL_PREFIX}rubq_{str(config_digest)[:8].lower()}_"
+        f"{str(subset_sha256)[:8].lower()}"
+    )
+
+
+def eval_collection_name(
+    config: Any,
+    *,
+    chunker: str,
+    dataset: str | None = None,
+    subset_sha256: str | None = None,
+) -> str:
+    """Имя eval-коллекции для чанкера (REQ-6, REQ-11, REQ-12).
+
+    ``dataset=None``/``"local"`` — прежнее поведение ``rag_eval_<config_hash>``.
+    ``dataset="rubq"`` — ``rag_eval_rubq_<config_hash[:8]>_<subset_sha256[:8]>``
+    (изолированная коллекция внешнего baseline).
+
+    Raises:
+        ConfigurationError: ``chunker`` пустой/не строка, неизвестный
+            ``dataset`` или невалидный ``subset_sha256``.
     """
     if not isinstance(chunker, str) or not chunker:
         raise ConfigurationError("chunker must be a non-empty string")
-    return EVAL_PREFIX + config_hash(config, chunker=chunker)
+    digest = config_hash(config, chunker=chunker)
+    if dataset is None or dataset == "local":
+        return EVAL_PREFIX + digest
+    if dataset == "rubq":
+        if subset_sha256 is None:
+            raise ConfigurationError(
+                "dataset='rubq' requires subset_sha256 (64 hex)"
+            )
+        return rubq_collection_name(digest, subset_sha256)
+    raise ConfigurationError(
+        f"unknown eval dataset {dataset!r}; expected one of: local, rubq"
+    )
 
 
 def require_eval_name(name: Any) -> str:
     """Проверяет каноничное имя eval-коллекции, иначе ``ConfigurationError``.
 
-    Единая точка правды перед create/delete: ``rag_dev`` и ``rag_eval_*``
-    неполного вида не проходят строгий regex.
+    Единая точка правды перед create/delete. Принимаются ровно два шаблона:
+    ``rag_eval_<64 hex>`` (локальный корпус E3) и
+    ``rag_eval_rubq_<8 hex>_<8 hex>`` (RuBQ 2.0 baseline). Обычный шаблон
+    **не ослаблен**: ``rag_eval_backup``, неполные хеши и ``rag_dev``
+    отвергаются.
     """
-    if not isinstance(name, str) or not EVAL_COLLECTION_RE.fullmatch(name):
+    if not _is_eval_name(name):
         raise ConfigurationError(
             f"refusing to mutate non-eval collection {name!r}"
         )
@@ -455,7 +521,7 @@ def delete_eval_collections(client: Any, *, name: str | None = None) -> list[str
     Args:
         client: клиент Qdrant.
         name: удалить одну конкретную коллекцию; ``None`` — все каноничные
-            ``rag_eval_<64 hex>``.
+            ``rag_eval_<64 hex>`` и ``rag_eval_rubq_<8 hex>_<8 hex>``.
 
     Returns:
         Отсортированный список фактически удалённых имён.
@@ -482,12 +548,11 @@ def delete_eval_collections(client: Any, *, name: str | None = None) -> list[str
     if name is not None:
         targets = [name] if name in names else []
     else:
-        targets = [item for item in names if EVAL_COLLECTION_RE.fullmatch(item)]
+        targets = [item for item in names if _is_eval_name(item)]
         suspicious = [
             item
             for item in names
-            if item.startswith(EVAL_PREFIX)
-            and not EVAL_COLLECTION_RE.fullmatch(item)
+            if item.startswith(EVAL_PREFIX) and not _is_eval_name(item)
         ]
     for suspicious_name in suspicious:
         logger.warning(

@@ -14,12 +14,18 @@ from pathlib import Path
 from typing import Final
 
 __all__ = [
+    "MEMORY_LIMIT_MB",
     "OFFLINE_ENV",
     "OFFLINE_ENV_KEYS",
+    "memory_guard",
     "peak_rss_mb",
     "set_offline_env",
     "versions",
 ]
+
+#: Порог пика RSS для тяжёлых прогонов (E4-T2b): при достижении прогон
+#: останавливается сам, не дожидаясь OOM-killer (машина 14 GiB).
+MEMORY_LIMIT_MB: Final[float] = 7000.0
 
 #: Переменные, гарантирующие отсутствие сети при работе с HF (REQ-14, REQ-15).
 OFFLINE_ENV: Final[dict[str, str]] = {
@@ -72,6 +78,37 @@ def peak_rss_mb() -> float:
             return 0.0
         return kibibytes / 1024.0
     return 0.0
+
+
+def memory_guard(
+    stage: str, *, limit_mb: float = MEMORY_LIMIT_MB
+) -> float:
+    """Останавливает прогон при ``VmHWM`` ≥ ``limit_mb`` (E4-T2b).
+
+    ``VmHWM`` — пик RSS за всё время жизни процесса, поэтому guard срабатывает
+    и тогда, когда память уже была освобождена: для предотвращения OOM это
+    безопаснее, чем мгновенный RSS.
+
+    Args:
+        stage: метка фазы (``index/dense``, ``index/upsert``, …) для диагностики.
+        limit_mb: порог в мебибайтах (по умолчанию :data:`MEMORY_LIMIT_MB`).
+
+    Returns:
+        Фактический пик RSS в мебибайтах (для лога).
+
+    Raises:
+        EvalMemoryError: пик достиг порога; сообщение содержит только стадию,
+            пик и порог.
+    """
+    from eval.errors import EvalMemoryError
+
+    peak = peak_rss_mb()
+    if peak >= float(limit_mb):
+        raise EvalMemoryError(
+            f"memory guard tripped at stage {stage!r}: VmHWM={peak:.0f} MB "
+            f">= limit {float(limit_mb):.0f} MB; stopping before OOM-killer"
+        )
+    return peak
 
 
 def _distribution_version(name: str) -> str | None:

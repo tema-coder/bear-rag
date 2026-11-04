@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -538,6 +539,34 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="каталог артефактов (default: eval/datasets/rubq2)",
+    )
+
+    rubq_run = rubq_sub.add_parser(
+        "run",
+        help="cold/warm индексация подвыборки + retrieval + метрики (E4-T2)",
+    )
+    rubq_run.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="удалить RuBQ-коллекцию и проиндексировать заново",
+    )
+    rubq_run.add_argument(
+        "--cleanup",
+        action="store_true",
+        help="удалить только эту RuBQ-коллекцию после записи run.json "
+        "(rag_eval_<64 hex> E3 и rag_dev не трогаются)",
+    )
+    rubq_run.add_argument(
+        "--dir",
+        type=Path,
+        default=None,
+        help="каталог артефактов подвыборки (default: eval/datasets/rubq2)",
+    )
+    rubq_run.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="каталог результатов eval/results (default: eval/results)",
     )
     return parser
 
@@ -1430,6 +1459,134 @@ def _run_rubq_check(directory: Path | None) -> int:
     return EXIT_OK
 
 
+def _run_rubq_run(
+    *,
+    rebuild: bool,
+    cleanup: bool,
+    directory: Path | None,
+    out: Path | None,
+) -> int:
+    """Cold/warm индексация RuBQ 2.0 и retrieval 200 запросов (E4-T2).
+
+    Прогон изолирован: своя коллекция ``rag_eval_rubq_<c8>_<s8>`` и scope
+    ``eval-rubq``/``eval``/``rubq``. Тексты параграфов/вопросов не печатаются:
+    только id, счётчики, хеши и метрики.
+    """
+    from eval.config import EVAL_ROOT, EvalConfig, EvalPaths, config_hash
+    from eval.rubq.load import load_subset
+    from eval.rubq.run import (
+        RUBQ_CHUNKER,
+        RUBQ_SESSION_ID,
+        RUBQ_SPACE_ID,
+        RUBQ_TENANT_ID,
+        index_rubq,
+        run_rubq,
+    )
+    from eval.runtime import set_offline_env
+    from eval.store import build_eval_client, rubq_collection_name
+    from eval.store.stack import build_eval_stack
+    from rag_parser.core.ports import RetrievalFilters
+
+    set_offline_env()
+    # E4-T2b: glibc arena и CUDA-фрагментация. Ставятся до первого импорта
+    # torch; для MALLOC_ARENA_MAX надёжнее экспорт в шелле (runbook).
+    os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    print(
+        "eval rubq env: "
+        f"MALLOC_ARENA_MAX={os.environ.get('MALLOC_ARENA_MAX')} "
+        f"PYTORCH_CUDA_ALLOC_CONF="
+        f"{os.environ.get('PYTORCH_CUDA_ALLOC_CONF')}",
+        flush=True,
+    )
+    dataset_dir = Path(directory) if directory is not None else _default_rubq_dir()
+    results_dir = Path(out) if out is not None else _default_results_dir()
+    settings = _settings()
+    config = EvalConfig(
+        paths=EvalPaths(
+            root=EVAL_ROOT,
+            datasets=dataset_dir,
+            results=results_dir,
+        )
+    )
+    subset = load_subset(dataset_dir)
+    digest = config_hash(config, chunker=RUBQ_CHUNKER)
+    collection = rubq_collection_name(digest, subset.subset_sha256)
+
+    client = build_eval_client(settings)
+    try:
+        stack = build_eval_stack(
+            settings,
+            client=client,
+            collection=collection,
+            chunker=RUBQ_CHUNKER,
+            tenant_id=RUBQ_TENANT_ID,
+            space_id=RUBQ_SPACE_ID,
+            lazy=True,
+        )
+        filters = RetrievalFilters.scoped(
+            RUBQ_SESSION_ID, RUBQ_TENANT_ID, RUBQ_SPACE_ID
+        )
+        index_result = index_rubq(
+            subset,
+            stack=stack,
+            client=client,
+            collection=collection,
+            config_digest=digest,
+            rebuild=rebuild,
+            cache_dir=EVAL_ROOT / ".cache",
+        )
+        result = run_rubq(
+            subset,
+            stack=stack,
+            client=client,
+            collection=collection,
+            filters=filters,
+            index_result=index_result,
+            results_dir=results_dir,
+            cleanup=cleanup,
+        )
+    finally:
+        client.close()
+
+    rubq = result.run["rubq"]
+    ci = rubq["ci95"]
+    print(
+        "eval rubq run ok: "
+        f"run_id={result.run_id} collection={collection} "
+        f"passages={rubq['passages']} queries={rubq['queries']} "
+        f"usable={rubq['usable_queries']} indexed={rubq['indexed']} "
+        f"cold={str(rubq['cold']).lower()} "
+        f"cold_s={rubq['cold_duration_s']} "
+        f"recall@10={rubq['metrics']['recall@10']:.4f} "
+        f"recall@50={rubq['metrics']['recall@50']:.4f} "
+        f"ndcg@10={rubq['metrics']['ndcg@10']:.4f} "
+        f"mrr@10={rubq['metrics']['mrr@10']:.4f} "
+        f"ci95_recall@10=[{ci['recall@10']['lo']:.4f},"
+        f"{ci['recall@10']['hi']:.4f}] "
+        f"subset_sha256={rubq['subset_sha256']} → {result.out_dir}"
+    )
+    isolation = rubq.get("isolation") or {}
+    print(
+        "eval rubq isolation: "
+        f"rag_dev={isolation.get('rag_dev_points_before')}"
+        f"→{isolation.get('rag_dev_points_after')} "
+        f"collection={isolation.get('collection_points_before')}"
+        f"→{isolation.get('collection_points_after')} "
+        f"other_unchanged={isolation.get('other_collections_unchanged')}"
+    )
+    cleanup_post = result.run.get("cleanup_post_check") or {}
+    if isinstance(cleanup_post, Mapping) and cleanup_post:
+        print(
+            "eval rubq cleanup: "
+            f"deleted={cleanup_post.get('deleted')} "
+            f"collection_exists_after="
+            f"{cleanup_post.get('collection_exists_after')} "
+            f"rag_dev_after={cleanup_post.get('rag_dev_points_after_cleanup')}"
+        )
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Точка входа CLI; возвращает код процесса (0/2/3)."""
     from rag_parser.core.errors import (
@@ -1524,6 +1681,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             if args.rubq_command == "check":
                 return _run_rubq_check(args.dir)
+            if args.rubq_command == "run":
+                return _run_rubq_run(
+                    rebuild=args.rebuild,
+                    cleanup=args.cleanup,
+                    directory=args.dir,
+                    out=args.out,
+                )
         if args.command == "parent-eval":
             return _run_parent_eval(
                 args.run_id,

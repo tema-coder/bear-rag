@@ -17,6 +17,7 @@ __all__ = [
     "EvalConfigError",
     "EvalDataError",
     "EvalError",
+    "EvalMemoryError",
     "EvalRunError",
 ]
 
@@ -39,3 +40,11 @@ class EvalDataError(EvalError):
 
 class EvalRunError(EvalError):
     """Сбой прогона харнесса (индексация, поиск, отчёт) вне конфига и данных."""
+
+
+class EvalMemoryError(EvalRunError):
+    """Пик RSS достиг guard-порога: прогон остановлен до OOM-killer.
+
+    Сообщение содержит только стадию, ``VmHWM`` и порог — без текстов
+    документов/запросов (Security NFR, REQ-17).
+    """
