@@ -488,6 +488,72 @@ def _parser() -> argparse.ArgumentParser:
         help="каталог результатов eval/results (default: eval/results)",
     )
 
+    rerank = subparsers.add_parser(
+        "rerank",
+        help="реранк 20/30/50: 9 точек, бюджет-гард, p50/p95 (REQ-10, AC-6)",
+    )
+    rerank.add_argument(
+        "--candidates",
+        default="20,30,50",
+        metavar="LIST",
+        help="кандидаты реранка через запятую (default: 20,30,50)",
+    )
+    rerank.add_argument(
+        "--repeats",
+        type=int,
+        default=3,
+        help="повторов на точку (default: 3)",
+    )
+    rerank.add_argument(
+        "--warmup",
+        type=int,
+        default=3,
+        help="прогревочных запросов вне статистики (default: 3)",
+    )
+    rerank.add_argument(
+        "--limit-questions",
+        type=int,
+        default=20,
+        help="сколько стратифицированных вопросов взять (default: 20)",
+    )
+    rerank.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="seed стратификации (default: EvalConfig.seed = 42)",
+    )
+    rerank.add_argument(
+        "--chunker",
+        default="recursive",
+        choices=CHUNKERS,
+        help="конфиг чанкинга проиндексированной коллекции (default: recursive)",
+    )
+    rerank.add_argument(
+        "--index-run",
+        type=Path,
+        default=None,
+        help="каталог (или run.json) прогона индексации "
+        "(default: последний для чанкера)",
+    )
+    rerank.add_argument(
+        "--labels",
+        type=Path,
+        default=None,
+        help="labels.jsonl (default: eval/datasets/local/labels.jsonl)",
+    )
+    rerank.add_argument(
+        "--datasets",
+        type=Path,
+        default=None,
+        help="каталог chunks/ (default: eval/datasets/local)",
+    )
+    rerank.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="каталог результатов eval/results (default: eval/results)",
+    )
+
     parent_eval = subparsers.add_parser(
         "parent-eval",
         help="parent-метрики слоя 3 из готовых артефактов E3 (без поиска)",
@@ -1337,6 +1403,141 @@ def _run_hnsw_ef(
     return EXIT_OK
 
 
+def _parse_candidates(values: str) -> tuple[int, ...]:
+    """``--candidates 20,30,50`` → кортеж положительных int без дублей."""
+    result: list[int] = []
+    for part in str(values).split(","):
+        item = part.strip()
+        if not item:
+            continue
+        value = int(item)
+        if value <= 0:
+            raise ValueError(f"candidate must be positive; got {value}")
+        if value not in result:
+            result.append(value)
+    if not result:
+        raise ValueError("--candidates must contain at least one value")
+    return tuple(result)
+
+
+def _run_rerank(
+    *,
+    candidates: str,
+    repeats: int,
+    warmup: int,
+    limit_questions: int,
+    seed: int | None,
+    chunker: str,
+    index_run: Path | None,
+    labels: Path | None,
+    datasets: Path | None,
+    out: Path | None,
+) -> int:
+    """Реранк 20/30/50 через ``SearchService`` (E4-T3, REQ-10, AC-6).
+
+    Своего цикла реранка нет: каждый вызов — ``SearchService.search`` с
+    ``use_rerank=True`` и ``rerank_candidates=c``. Коллекция E3 только
+    читается; тексты документов не печатаются.
+    """
+    from dataclasses import replace as dataclass_replace
+
+    from eval.errors import EvalDataError
+    from eval.harness.rerank import run_rerank_matrix, select_rerank_questions
+    from eval.harness.retrieval import load_corpus_index, load_queries
+    from eval.io.jsonl import read_json
+    from eval.runtime import set_offline_env
+    from eval.store import build_eval_client
+    from eval.store.stack import build_eval_reranker, build_eval_stack
+    from rag_parser.core.ports import RetrievalFilters
+
+    set_offline_env()
+    config = _index_config(None, datasets, out)
+    if labels is not None:
+        config = dataclass_replace(config, labels_path=Path(labels))
+    if seed is not None:
+        config = dataclass_replace(config, seed=int(seed))
+    candidate_values = _parse_candidates(candidates)
+
+    if index_run is None:
+        _, index_run_path, index_run_data = _find_index_run(
+            config.paths.results, chunker
+        )
+    else:
+        index_run_path = Path(index_run)
+        if index_run_path.is_dir():
+            index_run_path = index_run_path / "run.json"
+        index_run_data = read_json(index_run_path)
+        if not isinstance(index_run_data, Mapping):
+            raise EvalDataError("index run.json must be an object")
+    collection = str(index_run_data.get("collection_name") or "")
+    if not collection:
+        raise EvalDataError("index run.json is missing 'collection_name'")
+
+    settings = _settings()
+    client = build_eval_client(settings)
+    try:
+        reranker = build_eval_reranker(settings)
+        stack = build_eval_stack(
+            settings,
+            client=client,
+            collection=collection,
+            chunker=chunker,
+            reranker=reranker,
+        )
+        filters = RetrievalFilters.scoped(
+            str(index_run_data["session_id"]),
+            str(index_run_data["tenant_id"]),
+            str(index_run_data["space_id"]),
+        )
+        queries = load_queries(config)
+        selected_ids = set(
+            select_rerank_questions(
+                queries, n=int(limit_questions), seed=int(config.seed)
+            )
+        )
+        selected = tuple(
+            query for query in queries if query.question_id in selected_ids
+        )
+        corpus_index = load_corpus_index(
+            config.paths.datasets / "chunks", chunker
+        )
+        result = run_rerank_matrix(
+            stack,
+            selected,
+            filters=filters,
+            config=config,
+            corpus_index=corpus_index,
+            index_run=index_run_data,
+            results_dir=config.paths.results,
+            candidates=candidate_values,
+            repeats=int(repeats),
+            warmup=int(warmup),
+            reranker=reranker,
+        )
+    finally:
+        client.close()
+
+    guard = result.run.get("budget_guard") or {}
+    by_candidate = result.run.get("by_candidate") or []
+    parts: list[str] = []
+    for row in by_candidate:
+        parts.append(
+            f"c={row['candidate']} ndcg@10={row['ndcg_10']:.3f} "
+            f"recall@10={row['recall_10']:.3f} "
+            f"rerank_p50={row['rerank_p50_ms']:.0f}ms "
+            f"rerank_p95={row['rerank_p95_ms']:.0f}ms"
+        )
+    print(
+        "eval rerank ok: "
+        f"run_id={result.run_id} questions={len(selected)} "
+        f"repeats={result.run.get('repeats_used')} "
+        f"budget_guard={guard.get('triggered')} "
+        + " | ".join(parts)
+        + f" → {result.out_dir}"
+    )
+    return EXIT_OK
+
+
 def _run_parent_eval(
     run_id: str,
     *,
@@ -1831,6 +2032,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_hnsw_ef(
                 args.ef,
                 limit=args.limit,
+                chunker=args.chunker,
+                index_run=args.index_run,
+                labels=args.labels,
+                datasets=args.datasets,
+                out=args.out,
+            )
+        if args.command == "rerank":
+            return _run_rerank(
+                candidates=args.candidates,
+                repeats=args.repeats,
+                warmup=args.warmup,
+                limit_questions=args.limit_questions,
+                seed=args.seed,
                 chunker=args.chunker,
                 index_run=args.index_run,
                 labels=args.labels,

@@ -27,6 +27,7 @@ from rag_parser.core.errors import ConfigurationError
 from rag_parser.core.ports import (
     EmbeddingProvider,
     ModelInfo,
+    Reranker,
     SparseEncoder,
     SparseVector,
     VectorStore,
@@ -35,6 +36,7 @@ from rag_parser.core.ports import (
 __all__ = [
     "LazyEmbeddingProvider",
     "LazySparseEncoder",
+    "build_eval_reranker",
     "build_eval_stack",
 ]
 
@@ -65,6 +67,23 @@ def _build_sparse_provider(settings: Settings) -> SparseEncoder:
     from rag_parser.infrastructure.sparse.factory import build_sparse_encoder
 
     return build_sparse_encoder(settings)
+
+
+def build_eval_reranker(settings: Settings) -> Reranker:
+    """Реранкер по локальным настройкам (веса грузятся на первом ``rerank``).
+
+    ``stub`` строится из локальных ``settings`` (offline-тесты), реальный
+    провайдер — прод-фабрикой ``build_reranker``. Конструктор не загружает
+    модель, поэтому вызов безопасен и при ``use_rerank=False`` (REQ-25).
+    """
+    provider = str(settings.RERANKER_PROVIDER)
+    if provider == "stub":
+        from rag_parser.infrastructure.rerank.qwen3.stub import StubReranker
+
+        return StubReranker(settings)
+    from rag_parser.infrastructure.rerank.qwen3.factory import build_reranker
+
+    return build_reranker()
 
 
 def _dense_model_info(settings: Settings) -> ModelInfo:
@@ -255,6 +274,7 @@ def build_eval_stack(
     tenant_id: str | None = None,
     space_id: str | None = None,
     lazy: bool = False,
+    reranker: Reranker | None = None,
 ) -> EvalStack:
     """Собирает ``IndexDocumentService``/``SearchService`` для eval-прогона.
 
@@ -276,6 +296,8 @@ def build_eval_stack(
         lazy: не создавать провайдеры до первого использования (E4-T2b).
             Нужно cold-прогону RuBQ: при полном dense-кэше torch не
             импортируется, пока не начнётся реальное кодирование.
+        reranker: готовый реранкер (E4-T3). ``None`` — без реранка: модель
+            не создаётся и не загружается (REQ-25).
 
     ``session_id`` не входит в конструктор: он передаётся явно в
     ``IndexDocumentService.execute`` и ``SearchService.search`` (filters).
@@ -329,5 +351,7 @@ def build_eval_stack(
         index_documents=IndexDocumentService(
             dense, lexical, vector_store, local_settings
         ),
-        search=SearchService(dense, lexical, None, vector_store, local_settings),
+        search=SearchService(
+            dense, lexical, reranker, vector_store, local_settings
+        ),
     )
