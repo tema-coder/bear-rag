@@ -1720,6 +1720,46 @@ def _latest_artifact(
     return None
 
 
+def _warm_reproducibility(
+    results_dir: Path, run: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """``reproducibility`` warm-прогона того же ``config_hash`` (AC-10).
+
+    Основной (cold) прогон не хранит drift: поле появляется только у второго
+    прогона с ``--compare-run``. Ищем последний по ``run_id`` не-cold
+    ``run.json`` с тем же ``config_hash`` и непустой ``reproducibility``.
+    Возвращает новую запись с добавленным ``source_run_id``; вход не мутируется.
+    """
+    from eval.io.jsonl import read_json
+
+    config_hash = run.get("config_hash")
+    current_run_id = run.get("run_id")
+    if not isinstance(config_hash, str) or not config_hash:
+        return None
+    for path in reversed(sorted(Path(results_dir).glob("*/run.json"))):
+        candidate_run_id = path.parent.name
+        if candidate_run_id == current_run_id:
+            continue
+        try:
+            loaded = read_json(path)
+        except Exception:  # битый артефакт не роняет отчёт
+            continue
+        if not isinstance(loaded, Mapping):
+            continue
+        if loaded.get("config_hash") != config_hash:
+            continue
+        if loaded.get("cold") is True:
+            continue
+        reproducibility = loaded.get("reproducibility")
+        if not isinstance(reproducibility, Mapping) or not reproducibility:
+            continue
+        return {
+            **reproducibility,
+            "source_run_id": str(loaded.get("run_id") or candidate_run_id),
+        }
+    return None
+
+
 def _latest_rubq(results_dir: Path) -> Mapping[str, Any] | None:
     """``rubq``-секция последнего RuBQ-прогона (E4-T2).
 
@@ -1898,6 +1938,7 @@ def _run_report(
         rerank = _latest_artifact(results_dir, "rerank.json")
 
     rubq = _latest_rubq(results_dir)
+    reproducibility = _warm_reproducibility(results_dir, run)
     failures = _read_failures(run_dir, datasets_dir)
     ci95 = _local_ci95(run_dir, datasets_dir, run)
 
@@ -1910,6 +1951,7 @@ def _run_report(
         rerank=rerank,
         ci95=ci95,
         failures=failures,
+        reproducibility=reproducibility,
     )
     target = run_dir / "report.md"
     target.write_text(report, encoding="utf-8", newline="\n")

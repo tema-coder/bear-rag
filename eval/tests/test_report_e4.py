@@ -8,7 +8,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from eval.report.markdown import NOT_RUN_ARTIFACT, render_report
@@ -374,6 +376,63 @@ def test_validity_lists_risks_and_f03() -> None:
     ):
         assert marker in section
     assert "relative baseline" in section
+
+
+def _write_run(run_dir: Path, run: Mapping[str, Any]) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "run.json").write_text(
+        json.dumps(run), encoding="utf-8"
+    )
+
+
+def _warm_reproducibility_fixture() -> dict[str, Any]:
+    return {
+        "compared_run_id": "20261103T123738Z-535e18db",
+        "metric_drift_pp": 0.0,
+        "metrics_compared": 682,
+        "stub_bitwise_equal": False,
+        "tolerance_pp": 0.5,
+        "within_tolerance": True,
+    }
+
+
+def test_reproducibility_section_uses_warm_pair(tmp_path: Path) -> None:
+    from eval.cli import _warm_reproducibility
+
+    main_run = _run()
+    _write_run(tmp_path / "20261103T115754Z-535e18db", main_run)
+    warm_run = _run(run_id="20261103T123944Z-535e18db", cold=None)
+    warm_run["reproducibility"] = _warm_reproducibility_fixture()
+    _write_run(tmp_path / "20261103T123944Z-535e18db", warm_run)
+
+    found = _warm_reproducibility(tmp_path, main_run)
+
+    assert found is not None
+    assert found["source_run_id"] == "20261103T123944Z-535e18db"
+    assert "source_run_id" not in warm_run["reproducibility"]  # без мутации
+
+    report = render_report(
+        main_run, title="Eval run main", reproducibility=found
+    )
+    section = _section(report, "Воспроизводимость")
+
+    assert "| metric_drift_pp | 0.000000 |" in section
+    assert "| metrics_compared | 682 |" in section
+    assert "| tolerance_pp | 0.500000 |" in section
+    assert "| within_tolerance | да |" in section
+    assert "| source_run_id | 20261103T123944Z-535e18db |" in section
+    assert "не измерялось" not in section
+
+
+def test_reproducibility_not_measured_without_warm_pair(tmp_path: Path) -> None:
+    from eval.cli import _warm_reproducibility
+
+    main_run = _run()
+    _write_run(tmp_path / "20261103T115754Z-535e18db", main_run)
+
+    assert _warm_reproducibility(tmp_path, main_run) is None
+    report = render_report(main_run, title="Eval run main")
+    assert "не измерялось" in _section(report, "Воспроизводимость")
 
 
 def test_local_ci95_bootstraps_per_query_values() -> None:

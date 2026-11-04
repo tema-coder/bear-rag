@@ -741,12 +741,23 @@ def _by_format_lines(run: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def _reproducibility_lines(run: Mapping[str, Any]) -> list[str]:
-    """Секция «Воспроизводимость»: drift warm-пары (AC-10, REQ-14)."""
-    reproducibility = run.get("reproducibility")
-    if not isinstance(reproducibility, Mapping) or not reproducibility:
+def _reproducibility_lines(
+    run: Mapping[str, Any],
+    reproducibility: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Секция «Воспроизводимость»: drift warm-пары (AC-10, REQ-14).
+
+    Если в ``run.json`` основного прогона поля ``reproducibility`` нет,
+    используется запись warm-прогона того же ``config_hash``, найденная CLI
+    (``source_run_id`` указывает, из какого прогона взяты числа).
+    """
+    effective = run.get("reproducibility")
+    if not isinstance(effective, Mapping) or not effective:
+        effective = reproducibility
+    if not isinstance(effective, Mapping) or not effective:
         return ["не измерялось"]
     order = (
+        "source_run_id",
         "compared_run_id",
         "metric_drift_pp",
         "metrics_compared",
@@ -754,13 +765,11 @@ def _reproducibility_lines(run: Mapping[str, Any]) -> list[str]:
         "within_tolerance",
         "stub_bitwise_equal",
     )
-    keys = [key for key in order if key in reproducibility]
-    keys.extend(
-        sorted(str(key) for key in reproducibility if str(key) not in order)
-    )
+    keys = [key for key in order if key in effective]
+    keys.extend(sorted(str(key) for key in effective if str(key) not in order))
     lines = ["| Параметр | Значение |", "|---|---|"]
     for key in keys:
-        lines.append(f"| {key} | {_number(reproducibility.get(key))} |")
+        lines.append(f"| {key} | {_number(effective.get(key))} |")
     return lines
 
 
@@ -989,6 +998,7 @@ def render_report(
     rerank: Mapping[str, Any] | None = None,
     ci95: Sequence[Mapping[str, Any]] | None = None,
     failures: Sequence[Mapping[str, Any]] | None = None,
+    reproducibility: Mapping[str, Any] | None = None,
 ) -> str:
     """Рендерит Markdown-отчёт со всеми секциями REQ-13.
 
@@ -1004,6 +1014,8 @@ def render_report(
         rerank: содержимое ``rerank.json`` (E4-T3): 9 точек, бюджет-гард.
         ci95: строки bootstrap CI локальных метрик (:mod:`eval.report.ci`).
         failures: строки ``failures.jsonl`` для секции «Ошибки».
+        reproducibility: ``reproducibility`` warm-прогона того же
+            ``config_hash``, если в ``run`` её нет (AC-10). Не мутируется.
 
     Returns:
         Markdown-строка, завершённая переводом строки.
@@ -1079,7 +1091,7 @@ def render_report(
     sections["Стоимость"] = _cost_lines(
         run, rubq=rubq, rerank=rerank, hnsw_ablation=hnsw_ablation
     )
-    sections["Воспроизводимость"] = _reproducibility_lines(run)
+    sections["Воспроизводимость"] = _reproducibility_lines(run, reproducibility)
     sections["Угрозы валидности"] = _validity_lines(
         run, rubq=rubq, rerank=rerank, hnsw_ablation=hnsw_ablation
     )
