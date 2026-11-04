@@ -23,6 +23,7 @@ REQ-11, REQ-15, REQ-24, REQ-26).
         [--profile labels_profile.json]
     python -m eval.cli sample-audit --labels eval/datasets/local/labels.jsonl \\
         --out eval/datasets/local/labels_audit.jsonl --seed 42
+    python -m eval.cli audit-report --run-id <run_id> [--write-audit] [--publish]
     python -m eval.cli collection create --chunker recursive
     python -m eval.cli collection verify --chunker recursive
     python -m eval.cli collection delete --chunker recursive | --all
@@ -277,6 +278,58 @@ def _parser() -> argparse.ArgumentParser:
         type=float,
         default=0.10,
         help="доля выборки (default: 0.10)",
+    )
+
+    audit_report = subparsers.add_parser(
+        "audit-report",
+        help="сводка аудита эталонов REQ-26: agreement, reliable, labels.audit",
+    )
+    audit_report.add_argument(
+        "--labels",
+        type=Path,
+        default=None,
+        help="labels.jsonl (default: eval/datasets/local/labels.jsonl)",
+    )
+    audit_report.add_argument(
+        "--audit",
+        type=Path,
+        default=None,
+        help="labels_audit.jsonl (default: eval/datasets/local/labels_audit.jsonl)",
+    )
+    audit_report.add_argument(
+        "--run-id",
+        default=None,
+        help="run_id, в run.json которого записать labels.audit.* "
+        "и перерендерить report.md",
+    )
+    audit_report.add_argument(
+        "--results",
+        type=Path,
+        default=None,
+        help="каталог результатов (default: eval/results)",
+    )
+    audit_report.add_argument(
+        "--datasets",
+        type=Path,
+        default=None,
+        help="каталог артефактов (default: eval/datasets/local)",
+    )
+    audit_report.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="seed выборки аудита (default: 42)",
+    )
+    audit_report.add_argument(
+        "--write-audit",
+        action="store_true",
+        help="дописать поля версионирования в labels_audit.jsonl "
+        "(вердикты не меняются)",
+    )
+    audit_report.add_argument(
+        "--publish",
+        action="store_true",
+        help="опубликовать перерендеренный отчёт в docs/eval/",
     )
 
     collection = subparsers.add_parser(
@@ -997,8 +1050,16 @@ def _run_sample_audit(
     seed: int,
     fraction: float,
 ) -> int:
-    """Детерминированная выборка 10% и шаблон ``labels_audit.jsonl`` (REQ-26)."""
-    from eval.datasets.audit import sample_audit, write_audit_template
+    """Детерминированная выборка 10% и шаблон ``labels_audit.jsonl`` (REQ-26).
+
+    Строки версионируются: ``audit_version``/``sample_seed``/``source_sha256``
+    (sha256 ``labels.jsonl``). Вердикты существующих строк сохраняются.
+    """
+    from eval.datasets.audit import (
+        audit_source_sha256,
+        sample_audit,
+        write_audit_template,
+    )
     from eval.datasets.labels import LABELS_FILE, load_labels
 
     target_dir = _default_datasets_dir()
@@ -1017,13 +1078,110 @@ def _run_sample_audit(
         )
         return EXIT_FAILURE
     sample = sample_audit(labels, fraction=fraction, seed=seed)
-    written = write_audit_template(audit_target, sample)
+    digest = audit_source_sha256(labels_target)
+    written = write_audit_template(
+        audit_target, sample, seed=seed, source_sha256=digest
+    )
     print(
         "eval sample-audit ok: "
         f"sampled={len(sample)} of {len(labels)} seed={seed} "
-        f"rows={written} → {audit_target}"
+        f"rows={written} versioned=true → {audit_target}"
     )
     return EXIT_OK
+
+
+def _run_audit_report(
+    labels_path: Path | None,
+    audit_path: Path | None,
+    *,
+    run_id: str | None,
+    results: Path | None,
+    datasets: Path | None,
+    seed: int,
+    write_audit: bool,
+    publish: bool,
+) -> int:
+    """Сводка аудита REQ-26 и (опционально) запись ``labels.audit.*`` в run.
+
+    Выборка сверяется с детерминированными 10% (seed=42); неполная/чужая
+    выборка — ``EvalDataError`` (код 2). При ``--run-id`` обновляется только
+    секция ``labels.audit`` и перерендерится ``report.md``: retrieval-метрики
+    не пересчитываются и не меняются.
+    """
+    from eval.datasets.audit import (
+        AUDIT_VERSION,
+        audit_source_sha256,
+        audit_summary,
+        load_audit,
+        write_versioned_audit,
+    )
+    from eval.datasets.labels import LABELS_FILE, load_labels
+    from eval.io.jsonl import read_json, write_json
+
+    datasets_dir = (
+        Path(datasets) if datasets is not None else _default_datasets_dir()
+    )
+    results_dir = (
+        Path(results) if results is not None else _default_results_dir()
+    )
+    labels_target = (
+        Path(labels_path) if labels_path is not None else datasets_dir / LABELS_FILE
+    )
+    audit_target = (
+        Path(audit_path)
+        if audit_path is not None
+        else datasets_dir / "labels_audit.jsonl"
+    )
+
+    labels = load_labels(labels_target)
+    digest = audit_source_sha256(labels_target)
+    audit_rows = load_audit(audit_target)
+    if write_audit and audit_rows:
+        write_versioned_audit(
+            audit_target, audit_rows, source_sha256=digest, seed=seed
+        )
+        audit_rows = load_audit(audit_target)
+
+    summary = audit_summary(labels, audit_rows, seed=seed)
+    unreliable = not summary["reliable"]
+    print(
+        "eval audit-report ok: "
+        f"sampled={summary['sampled']} agreed={summary['agreed']} "
+        f"disagreed={summary['disagreed']} "
+        f"agreement={summary['agreement']:.3f} seed={summary['sample_seed']} "
+        f"reliable={summary['reliable']} labels_unreliable={unreliable} "
+        f"source_sha256={digest} → {audit_target}"
+    )
+
+    if run_id is None:
+        return EXIT_OK
+
+    run_dir = results_dir / run_id
+    run = read_json(run_dir / "run.json")
+    if not isinstance(run, Mapping):
+        raise ValueError("run.json must be an object")
+    labels_section = run.get("labels")
+    updated = {
+        **run,
+        "labels": {
+            **(dict(labels_section) if isinstance(labels_section, Mapping) else {}),
+            "audit": {
+                **summary,
+                "audit_version": AUDIT_VERSION,
+                "source_sha256": digest,
+                "labels_unreliable": unreliable,
+            },
+        },
+        "labels_unreliable": unreliable,
+    }
+    write_json(run_dir / "run.json", updated)
+    print(f"eval audit-report: labels.audit → {run_dir / 'run.json'}")
+    return _run_report(
+        run_id,
+        results=results_dir,
+        datasets=datasets_dir,
+        publish=publish,
+    )
 
 
 def _settings():
@@ -2389,6 +2547,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.out,
                 seed=args.seed,
                 fraction=args.fraction,
+            )
+        if args.command == "audit-report":
+            return _run_audit_report(
+                args.labels,
+                args.audit,
+                run_id=args.run_id,
+                results=args.results,
+                datasets=args.datasets,
+                seed=args.seed,
+                write_audit=args.write_audit,
+                publish=args.publish,
             )
         if args.command == "collection":
             if args.collection_command == "create":

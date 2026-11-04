@@ -34,6 +34,7 @@ REQUIRED_SECTIONS: Final[tuple[str, ...]] = (
     "Корпус",
     "Конфигурация",
     "Слой 1 — целостность",
+    "Аудит эталонов",
     "Слой 2 — retrieval",
     "Абляция `hnsw_ef` (не прод-путь)",
     "Абляция `semantic` (не прод-путь)",
@@ -859,6 +860,74 @@ def _integrity_lines(
     ]
 
 
+def _labels_audit(run: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """``run["labels"]["audit"]`` или ``None`` (REQ-26)."""
+    labels = run.get("labels")
+    if not isinstance(labels, Mapping):
+        return None
+    audit = labels.get("audit")
+    return audit if isinstance(audit, Mapping) and audit else None
+
+
+def _audit_lines(run: Mapping[str, Any]) -> list[str]:
+    """Секция «Аудит эталонов»: agreement и флаг ``labels_unreliable``.
+
+    Числа берутся из ``run.json`` (``labels.audit``) без пересчёта; при
+    отсутствии аудита печатается явная пометка, а не пустая таблица.
+    """
+    audit = _labels_audit(run)
+    if audit is None:
+        return ["не выполнялось (аудит эталонов не подключён)"]
+
+    reliable = audit.get("reliable")
+    unreliable = audit.get("labels_unreliable")
+    if unreliable is None:
+        unreliable = reliable is False
+    lines = [
+        "| Параметр | Значение |",
+        "|---|---|",
+        f"| sampled | {_number(audit.get('sampled'))} |",
+        f"| agreed | {_number(audit.get('agreed'))} |",
+        f"| disagreed | {_number(audit.get('disagreed'))} |",
+        f"| audit_agreement | {_number(audit.get('agreement'))} |",
+        f"| sample_seed | {_number(audit.get('sample_seed'))} |",
+        f"| audit_version | {_number(audit.get('audit_version'))} |",
+        f"| source_sha256 | {_number(audit.get('source_sha256'))} |",
+        f"| reliable | {_number(reliable)} |",
+        f"| labels_unreliable | {_number(unreliable)} |",
+    ]
+    if unreliable:
+        lines.extend(
+            [
+                "",
+                "> **labels_unreliable:** согласие аудита "
+                f"{_number(audit.get('agreement'))} ниже порога 0.9 — "
+                "эталоны требуют пересмотра до публикации метрик.",
+            ]
+        )
+    return lines
+
+
+def _audit_threat_lines(run: Mapping[str, Any]) -> list[str]:
+    """Предупреждение в «Угрозах валидности» при ``labels_unreliable``."""
+    audit = _labels_audit(run)
+    if audit is None:
+        return []
+    reliable = audit.get("reliable")
+    unreliable = audit.get("labels_unreliable")
+    if unreliable is None:
+        unreliable = reliable is False
+    if not unreliable:
+        return []
+    return [
+        "- **labels_unreliable (REQ-26):** согласие аудита эталонов "
+        f"{_number(audit.get('agreement'))} < 0.9 "
+        f"({_number(audit.get('agreed'))} agree / "
+        f"{_number(audit.get('sampled'))} sampled) — метрики построены на "
+        "спорных эталонах; нужен пересмотр промпта/разметки."
+    ]
+
+
 def _validity_lines(
     run: Mapping[str, Any],
     *,
@@ -874,7 +943,7 @@ def _validity_lines(
     """
     model = str(run.get("embedder_model") or "")
     if not model or model.startswith("stub"):
-        return [
+        return _audit_threat_lines(run) + [
             "- Stub-эмбеддер и stub-sparse детерминированы, но **не семантические**: "
             "метрики проверяют проводку и формулы, а не качество поиска.",
             "- Корпус smoke — 3 синтетических Markdown-документа, а не реальные "
@@ -928,6 +997,7 @@ def _validity_lines(
             "`config_hash`; исправление требует переиндексации."
         )
 
+    lines.extend(_audit_threat_lines(run))
     lines.extend(_risk_lines(run, rubq=rubq, rerank=rerank, hnsw_ablation=hnsw_ablation))
     return lines
 
@@ -1099,6 +1169,7 @@ def render_report(
         )
     sections["Конфигурация"] = config_lines
     sections["Слой 1 — целостность"] = _integrity_lines(run, integrity_summary)
+    sections["Аудит эталонов"] = _audit_lines(run)
     sections["Слой 2 — retrieval"] = _retrieval_lines(run)
     sections["Абляция `hnsw_ef` (не прод-путь)"] = _hnsw_ablation_lines(
         hnsw_ablation
