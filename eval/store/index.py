@@ -52,6 +52,7 @@ from eval.store.collection import (
     verify_eval_collection,
 )
 from eval.store.isolation import RAG_DEV_COLLECTION, collection_counts
+from eval.weights import model_weights
 from rag_parser.core.entities import Chunk
 from rag_parser.core.errors import ConfigurationError
 
@@ -481,6 +482,7 @@ def _build_run(
         "embedder_revision": dense_revision,
         "sparse_model": str(sparse.model_name),
         "sparse_revision": sparse.revision,
+        "weights": model_weights(str(dense.model_name), str(sparse.model_name)),
         "embedding_dim": int(dimension or settings.EMBEDDING_DIM),
         "peak_rss_mb": peak_rss_mb(),
         "hnsw_ef": actual.hnsw_ef,

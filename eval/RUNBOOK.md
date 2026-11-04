@@ -56,3 +56,36 @@ sleep 120; tail -5 eval/results/rubq_run.log
   `cold_duration_s`, `dense_source`/`sparse_source`, `peak_rss_mb`.
 - Коллекция E3 `rag_eval_<64hex>` и `rag_dev` не трогаются: `--rebuild`
   удаляет только `rag_eval_rubq_<8>_<8>`.
+
+## Правило: одно имя модели = одни веса (E5-T0b)
+
+Числа отчёта сопоставляются с конкретными файлами весов, поэтому имя модели
+в `Settings` — это **контракт**: под одним именем всегда одни и те же веса.
+
+- **Нельзя подменять веса под тем же именем.** Не перекачивать `main` в
+  существующий HF-кэш «поверх» и не подменять файлы снапшота вручную: иначе
+  `config_hash` не изменится, а числа будут получены на других весах.
+- **Новая версия — новое имя или явная ревизия.** Либо
+  `EMBEDDING_MODEL_NAME=<org>/<new-name>`, либо `EMBEDDING_REVISION=<commit-sha>`
+  (для sparse — `SPARSE_MODEL_NAME`/`SPARSE_REVISION`).
+- **После смены** `config_hash` меняется → `python -m eval index` создаёт
+  **новую** коллекцию `rag_eval_<config_hash>`. Старую коллекцию не удалять:
+  она нужна для сравнения; `--cleanup` (и `collection delete`) — только
+  осознанно, после сохранения артефактов.
+- **Как проверить, чем получены числа:** поле `weights` в `run.json`
+  (`embedding`/`sparse`: `model`, `snapshot`, `revision_ref`, `files`,
+  `weights_sha256`) или секция «Веса моделей» в `report.md`. Значения
+  считаются офлайн по локальному HF-кэшу (`eval/weights.py`); при отсутствии
+  кэша печатается «н/д», прогон не падает.
+
+Проверить отпечаток вручную:
+
+```bash
+/home/artemi/project/RAG/.venv/bin/python - <<'PY'
+from eval.weights import weights_fingerprint
+from rag_parser.core.config import Settings
+s = Settings()
+print(weights_fingerprint(str(s.EMBEDDING_MODEL_NAME)))
+print(weights_fingerprint(str(s.SPARSE_MODEL_NAME)))
+PY
+```

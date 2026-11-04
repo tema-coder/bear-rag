@@ -53,6 +53,7 @@ from eval.io.jsonl import read_json, write_json
 from eval.runtime import peak_rss_mb, versions
 from eval.store.index import IndexRun, index_corpus
 from eval.store.stack import build_eval_stack
+from eval.weights import model_weights
 from rag_parser.chunkers.breadcrumb import breadcrumb_for_path, enrich_text
 from rag_parser.core.entities import Chunk
 from rag_parser.core.ports import EmbeddingProvider, RetrievalFilters
@@ -1389,6 +1390,13 @@ def _run_semantic(
         settings=settings,
         failures_total=failures_total,
     )
+    weights = index_result.run.get("weights")
+    if not isinstance(weights, Mapping) or not weights:
+        weights = model_weights(
+            str(index_result.run.get("embedder_model") or ""),
+            str(index_result.run.get("sparse_model") or ""),
+        )
+    run = {**run, "weights": weights}
     write_json(out_dir / "run.json", run)
     (out_dir / "report.md").write_text(
         render_semantic_report(run), encoding="utf-8"

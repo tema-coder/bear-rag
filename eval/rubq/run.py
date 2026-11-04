@@ -57,6 +57,7 @@ from eval.store.collection import (
     verify_eval_collection,
 )
 from eval.store.isolation import RAG_DEV_COLLECTION, collection_counts
+from eval.weights import model_weights
 from rag_parser.application.index_document import POINT_NAMESPACE
 from rag_parser.core.errors import ConfigurationError
 from rag_parser.core.ports import RetrievalFilters, SparseVector, VectorPoint
@@ -1433,6 +1434,9 @@ def run_rubq(
         .isoformat(),
         "duration_s": round(duration_s, 3),
         "peak_rss_mb": peak_rss_mb(),
+        "weights": model_weights(
+            str(info.model_name), str(sparse_info.model_name)
+        ),
         "rubq": {
             "subset_sha256": subset.subset_sha256,
             "collection": collection,

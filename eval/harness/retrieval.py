@@ -52,6 +52,7 @@ from eval.metrics import (
     evaluate_retrieval,
 )
 from eval.runtime import peak_rss_mb, versions
+from eval.weights import model_weights
 from rag_parser.core.ports import (
     ModelInfo,
     RetrievalFilters,
@@ -966,6 +967,12 @@ def run_retrieval(
     # сервер использует ``ef_construct``, эффективное значение — max с prefetch.
     effective_ef = max(ef_construct, int(config.prefetch))
     embedder_model = index_run.get("embedder_model")
+    sparse_model = index_run.get("sparse_model")
+    weights = index_run.get("weights")
+    if not isinstance(weights, Mapping) or not weights:
+        weights = model_weights(
+            str(embedder_model or ""), str(sparse_model or "")
+        )
     reproducibility = (
         reproducibility_payload(
             previous_run, {"metrics": {"retrieval": retrieval_metrics_payload}},
@@ -990,6 +997,8 @@ def run_retrieval(
         "hnsw_ef_source": "server default",
         "effective_ef": effective_ef,
         "embedder_model": embedder_model,
+        "sparse_model": sparse_model,
+        "weights": weights,
         "cleanup": bool(cleanup),
         "isolation": isolation_payload,
         "reproducibility": reproducibility,

@@ -47,6 +47,7 @@ REQUIRED_SECTIONS: Final[tuple[str, ...]] = (
     "Ошибки",
     "Стоимость",
     "Воспроизводимость",
+    "Веса моделей",
     "Угрозы валидности",
 )
 
@@ -800,6 +801,54 @@ def _reproducibility_lines(
     return lines
 
 
+def _weights_lines(run: Mapping[str, Any]) -> list[str]:
+    """Секция «Веса моделей»: snapshot и ``weights_sha256`` (REQ-14, E5-T0b).
+
+    Значения берутся из ``run.json → weights`` без пересчёта. Артефакты до
+    E5-T0b поля не имеют: для них CLI (``python -m eval report``) вычисляет
+    отпечатки при рендере; здесь без них печатается «н/д».
+    """
+    stored = run.get("weights")
+    entries: list[tuple[str, Any]] = []
+    if isinstance(stored, Mapping) and stored:
+        for role in ("embedding", "sparse"):
+            entries.append((role, stored.get(role)))
+    else:
+        entries = [
+            (
+                "embedding",
+                {"model": run.get("embedder_model")},
+            ),
+            ("sparse", {"model": run.get("sparse_model")}),
+        ]
+
+    lines = [
+        "| Роль | Модель | snapshot | weights_sha256 | Файлов |",
+        "|---|---|---|---|---|",
+    ]
+    for role, value in entries:
+        if not isinstance(value, Mapping):
+            lines.append(f"| {role} | н/д | н/д | н/д | н/д |")
+            continue
+        files = value.get("files")
+        count = len(files) if isinstance(files, Mapping) else None
+        digest = value.get("weights_sha256")
+        lines.append(
+            f"| {role} | {_number(value.get('model'))} | "
+            f"{_number(value.get('snapshot'))} | "
+            f"{_number(digest)} | {_number(count)} |"
+        )
+    lines.extend(
+        [
+            "",
+            "Веса читаются из локального HF-кэша (`HF_HUB_OFFLINE=1`), сеть не "
+            "используется. Правило проекта: одно имя модели = одни веса; "
+            "фактические файлы фиксируются `weights_sha256`.",
+        ]
+    )
+    return lines
+
+
 def _integrity_lines(
     run: Mapping[str, Any], integrity_summary: Mapping[str, Any] | None
 ) -> list[str]:
@@ -990,12 +1039,14 @@ def _validity_lines(
         "- Веса читаются из локального HF-кэша (`HF_HUB_OFFLINE=1`), "
         "сеть к HF не используется.",
     ]
-    if run.get("embedder_revision") is None or run.get("sparse_revision") is None:
-        lines.append(
-            "- **F-03 (ревизии `null`):** `embedder_revision`/"
-            "`sparse_revision` = null — подмена весов на HF не изменит "
-            "`config_hash`; исправление требует переиндексации."
-        )
+    lines.append(
+        "- **F-03 (mutable ref):** ревизия по умолчанию (`main`) — mutable "
+        "ref; подмена весов под тем же именем не меняет `config_hash`. "
+        "Правило проекта: новая версия получает новое имя модели или "
+        "явную ревизию (`EMBEDDING_REVISION=<sha>`); фактические веса "
+        "зафиксированы по `weights_sha256` (см. «Веса моделей»). "
+        "Переиндексация текущих чисел не требуется."
+    )
 
     lines.extend(_audit_threat_lines(run))
     lines.extend(_risk_lines(run, rubq=rubq, rerank=rerank, hnsw_ablation=hnsw_ablation))
@@ -1195,6 +1246,7 @@ def render_report(
         run, rubq=rubq, rerank=rerank, hnsw_ablation=hnsw_ablation
     )
     sections["Воспроизводимость"] = _reproducibility_lines(run, reproducibility)
+    sections["Веса моделей"] = _weights_lines(run)
     sections["Угрозы валидности"] = _validity_lines(
         run, rubq=rubq, rerank=rerank, hnsw_ablation=hnsw_ablation
     )

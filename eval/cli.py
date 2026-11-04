@@ -2252,6 +2252,34 @@ def _run_report(
     failures = _read_failures(run_dir, datasets_dir)
     ci95 = _local_ci95(run_dir, datasets_dir, run)
 
+    # Артефакты до E5-T0b не содержат ``weights``: отпечатки считаются при
+    # рендере (локальный кэш, без сети) и в run.json не перезаписываются.
+    if not isinstance(run.get("weights"), Mapping) or not run.get("weights"):
+        from eval.weights import weights_fingerprint
+
+        names: dict[str, Any] = {
+            "embedding": run.get("embedder_model"),
+            "sparse": run.get("sparse_model"),
+        }
+        index_run_id = run.get("index_run_id")
+        if isinstance(index_run_id, str) and index_run_id:
+            index_path = results_dir / index_run_id / "run.json"
+            if index_path.is_file():
+                index_run = read_json(index_path)
+                if isinstance(index_run, Mapping):
+                    names["embedding"] = names["embedding"] or index_run.get(
+                        "embedder_model"
+                    )
+                    names["sparse"] = names["sparse"] or index_run.get(
+                        "sparse_model"
+                    )
+        computed: dict[str, Any] = {}
+        for role, model_name in names.items():
+            if isinstance(model_name, str) and model_name.strip():
+                computed[role] = weights_fingerprint(model_name)
+        if any(value is not None for value in computed.values()):
+            run = {**run, "weights": computed}
+
     report = render_report(
         run,
         title=f"Eval run {run_id}",
