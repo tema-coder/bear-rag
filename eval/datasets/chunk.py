@@ -202,6 +202,7 @@ def artifact_from_chunks(
     chunker: str,
     chunk_size: int = CHUNK_SIZE,
     overlap: int = OVERLAP,
+    chunker_version: int = CHUNKER_VERSION,
 ) -> dict[str, Any]:
     """Собирает ``chunks/<id>.<chunker>.json`` по контракту задачи E2-T3.
 
@@ -212,6 +213,8 @@ def artifact_from_chunks(
         chunker: имя конфига.
         chunk_size: размер текстового чанка (TECH-6).
         overlap: перекрытие (TECH-6).
+        chunker_version: версия сборщика (``2`` — semantic-маппинг по
+            оффсетам, E5-T2); по умолчанию контракт E2.
 
     Returns:
         Новый словарь артефакта; входные чанки только читаются.
@@ -228,7 +231,7 @@ def artifact_from_chunks(
         "overlap": int(overlap),
         "chunks_total": len(records),
         "chunks": records,
-        "chunker_version": CHUNKER_VERSION,
+        "chunker_version": int(chunker_version),
     }
 
 

@@ -36,6 +36,7 @@ REQUIRED_SECTIONS: Final[tuple[str, ...]] = (
     "Слой 1 — целостность",
     "Слой 2 — retrieval",
     "Абляция `hnsw_ef` (не прод-путь)",
+    "Абляция `semantic` (не прод-путь)",
     "Слой 3 — достаточность контекста",
     "Реранк",
     "RuBQ 2.0",
@@ -226,6 +227,31 @@ def _hnsw_ablation_lines(hnsw_ablation: Mapping[str, Any] | None) -> list[str]:
         ]
         lines.append("| " + " | ".join(cells) + " |")
     return lines
+
+
+def _semantic_ablation_lines(
+    semantic_ablation: Mapping[str, Any] | None,
+) -> list[str]:
+    """Секция-ссылка на отдельный отчёт semantic-абляции (REQ-20).
+
+    Числа абляции **не** дублируются в основном отчёте: здесь только
+    идентификатор прогона и путь к ``eval/results/<run_id>/report.md``.
+    """
+    if not isinstance(semantic_ablation, Mapping) or not semantic_ablation:
+        return ["не выполнялось (абляция вне прод-пути)"]
+    run_id = str(semantic_ablation.get("run_id") or "")
+    if not run_id:
+        return ["не выполнялось (абляция вне прод-пути)"]
+    path = f"eval/results/{run_id}/report.md"
+    return [
+        "**Не прод-путь (REQ-20).** Отдельный отчёт semantic-абляции: "
+        f"`{path}` (chunker=semantic, chunker_version="
+        f"{_number(semantic_ablation.get('chunker_version'))}, "
+        f"документов={_number(semantic_ablation.get('documents_total'))}, "
+        f"чанков={_number(semantic_ablation.get('chunks_total'))}).",
+        "",
+        f"[{path}]({path})",
+    ]
 
 
 def _rerank_lines(rerank: Mapping[str, Any] | None) -> list[str]:
@@ -994,6 +1020,7 @@ def render_report(
     title: str,
     integrity_summary: Mapping[str, Any] | None = None,
     hnsw_ablation: Mapping[str, Any] | None = None,
+    semantic_ablation: Mapping[str, Any] | None = None,
     rubq: Mapping[str, Any] | None = None,
     rerank: Mapping[str, Any] | None = None,
     ci95: Sequence[Mapping[str, Any]] | None = None,
@@ -1009,6 +1036,8 @@ def render_report(
             секции «Слой 1»; ``None`` — честная ссылка на артефакты E2.
         hnsw_ablation: содержимое ``hnsw_ef.json`` (E4-T4) для отдельной
             подсекции абляции; ``None`` — пометка «не выполнялось».
+        semantic_ablation: ``run.json`` semantic-абляции (REQ-20); в основной
+            отчёт попадает только ссылка, числа — в отдельном артефакте.
         rubq: ``rubq``-секция ``run.json`` baseline (E4-T2); ``None`` —
             пометка «не выполнялось». Не смешивается с локальными метриками.
         rerank: содержимое ``rerank.json`` (E4-T3): 9 точек, бюджет-гард.
@@ -1073,6 +1102,9 @@ def render_report(
     sections["Слой 2 — retrieval"] = _retrieval_lines(run)
     sections["Абляция `hnsw_ef` (не прод-путь)"] = _hnsw_ablation_lines(
         hnsw_ablation
+    )
+    sections["Абляция `semantic` (не прод-путь)"] = _semantic_ablation_lines(
+        semantic_ablation
     )
     sections["Слой 3 — достаточность контекста"] = _parent_mode_lines(run)
     sections["Реранк"] = _rerank_lines(rerank)

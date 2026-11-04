@@ -488,6 +488,64 @@ def _parser() -> argparse.ArgumentParser:
         help="каталог результатов eval/results (default: eval/results)",
     )
 
+    semantic = subparsers.add_parser(
+        "semantic",
+        help="semantic-абляция на 5 документах: чанкинг + индексация + метрики "
+        "(REQ-20, не прод-путь)",
+    )
+    semantic.add_argument(
+        "--limit",
+        type=int,
+        default=5,
+        help="сколько документов взять в абляцию (default: 5)",
+    )
+    semantic.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="seed детерминированного выбора документов (default: 42)",
+    )
+    semantic.add_argument(
+        "--modes",
+        default="hybrid,dense_only",
+        metavar="LIST",
+        help="режимы retrieval через запятую (default: hybrid,dense_only)",
+    )
+    semantic.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="manifest.json (default: eval/datasets/local/manifest.json)",
+    )
+    semantic.add_argument(
+        "--datasets",
+        type=Path,
+        default=None,
+        help="каталог extracted/, chunks/ (default: eval/datasets/local)",
+    )
+    semantic.add_argument(
+        "--labels",
+        type=Path,
+        default=None,
+        help="labels.jsonl (default: <datasets>/labels.jsonl)",
+    )
+    semantic.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="каталог результатов eval/results (default: eval/results)",
+    )
+    semantic.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="удалить semantic-коллекцию и проиндексировать заново",
+    )
+    semantic.add_argument(
+        "--force-chunk",
+        action="store_true",
+        help="пересчитать semantic-артефакты, даже если параметры совпадают",
+    )
+
     rerank = subparsers.add_parser(
         "rerank",
         help="реранк 20/30/50: 9 точек, бюджет-гард, p50/p95 (REQ-10, AC-6)",
@@ -1408,6 +1466,78 @@ def _run_hnsw_ef(
     return EXIT_OK
 
 
+def _run_semantic(
+    *,
+    limit: int,
+    seed: int,
+    modes: str,
+    manifest: Path | None,
+    datasets: Path | None,
+    labels: Path | None,
+    out: Path | None,
+    rebuild: bool,
+    force_chunk: bool,
+) -> int:
+    """Semantic-абляция вне прод-пути: 5 документов, отдельная коллекция.
+
+    Коллекция считается по ``config_hash(chunker="semantic")`` и не совпадает
+    с recursive/token. Тексты документов не печатаются: в stdout только
+    счётчики, метрики Recall@10/nDCG@10/MRR@10 и путь к артефактам.
+    """
+    from dataclasses import replace as dataclass_replace
+
+    from eval.harness.semantic import run_semantic_ablation
+    from eval.runtime import set_offline_env
+    from eval.store import build_eval_client
+    from rag_parser.infrastructure.embeddings.qwen3.factory import (
+        build_embedding_provider,
+    )
+
+    set_offline_env()
+    config = _index_config(manifest, datasets, out)
+    if labels is not None:
+        config = dataclass_replace(config, labels_path=Path(labels))
+    mode_names = tuple(part.strip() for part in modes.split(",") if part.strip())
+    settings = _settings()
+    client = build_eval_client(settings)
+    try:
+        provider = build_embedding_provider()
+        result = run_semantic_ablation(
+            config,
+            settings=settings,
+            client=client,
+            provider=provider,
+            limit=limit,
+            seed=seed,
+            modes=mode_names,
+            rebuild=rebuild,
+            force_chunk=force_chunk,
+        )
+    finally:
+        client.close()
+
+    parts: list[str] = []
+    retrieval = result.run.get("metrics", {}).get("retrieval", {})
+    for mode in mode_names:
+        overall = (retrieval.get(mode) or {}).get("overall") or {}
+        parts.append(
+            f"{mode} recall@10={overall.get('recall@10', 0.0):.3f} "
+            f"ndcg@10={overall.get('ndcg@10', 0.0):.3f} "
+            f"mrr@10={overall.get('mrr@10', 0.0):.3f}"
+        )
+    print(
+        "eval semantic ok: "
+        f"run_id={result.run_id} "
+        f"documents={result.run['documents_total']} "
+        f"chunks={result.run['chunks_total']} "
+        f"chunking_duration_s={result.run['chunking_duration_s']} "
+        f"collection={result.run['collection_name']} "
+        + " | ".join(parts)
+        + f" → {result.out_dir}"
+    )
+    return EXIT_OK
+
+
 def _parse_candidates(values: str) -> tuple[int, ...]:
     """``--candidates 20,30,50`` → кортеж положительных int без дублей."""
     result: list[int] = []
@@ -1696,6 +1826,27 @@ def _run_parent_eval(
     return EXIT_OK
 
 
+def _latest_semantic_run(results_dir: Path) -> Mapping[str, Any] | None:
+    """Последний ``run.json`` semantic-абляции (только чтение, REQ-20)."""
+    from eval.io.jsonl import read_json
+
+    for path in reversed(sorted(Path(results_dir).glob("*/run.json"))):
+        try:
+            loaded = read_json(path)
+        except Exception as exc:  # битый артефакт не роняет отчёт
+            print(
+                f"eval report: skip {path}: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            continue
+        if (
+            isinstance(loaded, Mapping)
+            and loaded.get("stage") == "semantic_ablation"
+        ):
+            return loaded
+    return None
+
+
 def _latest_artifact(
     results_dir: Path, filename: str
 ) -> Mapping[str, Any] | None:
@@ -1937,6 +2088,7 @@ def _run_report(
     if rerank is None:
         rerank = _latest_artifact(results_dir, "rerank.json")
 
+    semantic_ablation = _latest_semantic_run(results_dir)
     rubq = _latest_rubq(results_dir)
     reproducibility = _warm_reproducibility(results_dir, run)
     failures = _read_failures(run_dir, datasets_dir)
@@ -1947,6 +2099,7 @@ def _run_report(
         title=f"Eval run {run_id}",
         integrity_summary=integrity_summary,
         hnsw_ablation=hnsw_ablation,
+        semantic_ablation=semantic_ablation,
         rubq=rubq,
         rerank=rerank,
         ci95=ci95,
@@ -2265,6 +2418,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out=args.out,
                 compare_run=args.compare_run,
                 cleanup=args.cleanup,
+            )
+        if args.command == "semantic":
+            return _run_semantic(
+                limit=args.limit,
+                seed=args.seed,
+                modes=args.modes,
+                manifest=args.manifest,
+                datasets=args.datasets,
+                labels=args.labels,
+                out=args.out,
+                rebuild=args.rebuild,
+                force_chunk=args.force_chunk,
             )
         if args.command == "hnsw-ef":
             return _run_hnsw_ef(
