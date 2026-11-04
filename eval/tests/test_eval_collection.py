@@ -175,6 +175,27 @@ def test_eval_collection_name_changes_with_chunk_size() -> None:
     assert first != second
 
 
+def test_chunk_size_200_to_300_changes_hash_and_collection() -> None:
+    """AC-2: смена ``chunk_size`` 200→300 — другой hash и другая коллекция.
+
+    Только конфиг, без индексации: warm-прогон не должен переиспользовать
+    коллекцию с другим ``config_hash``.
+    """
+    base = EvalConfig(chunk_size=200)
+    changed = EvalConfig(chunk_size=300)
+    base_hash = config_hash(base, chunker="recursive")
+    changed_hash = config_hash(changed, chunker="recursive")
+    assert base_hash != changed_hash
+    assert eval_collection_name(base, chunker="recursive") == "rag_eval_" + base_hash
+    assert (
+        eval_collection_name(changed, chunker="recursive")
+        == "rag_eval_" + changed_hash
+    )
+    assert eval_collection_name(
+        base, chunker="recursive"
+    ) != eval_collection_name(changed, chunker="recursive")
+
+
 def test_eval_collection_name_changes_with_chunker() -> None:
     config = EvalConfig()
     assert eval_collection_name(config, chunker="recursive") != eval_collection_name(
