@@ -31,6 +31,8 @@ REQ-11, REQ-15, REQ-24, REQ-26).
     python -m eval.cli run --chunker recursive [--modes hybrid,dense_only] [--limit N] \\
         [--compare-run <run_id>] [--cleanup]
     python -m eval.cli parent-eval --run-id <run_id>
+    python -m eval.cli cutoff-metrics --run-id <run_id>[,<run_id>] [--top-k 20]
+    python -m eval.cli rerank-metrics --run-id <run_id> [--top-k 10,5,3]
     python -m eval.cli report --run-id <run_id>
     python -m eval.cli rubq subset [--raw DIR] [--out DIR] [--seed 42] \\
         [--queries 200] [--passages 5000] [--split dev|test]
@@ -691,6 +693,63 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="labels.jsonl (default: <datasets>/labels.jsonl)",
+    )
+
+    cutoff_metrics = subparsers.add_parser(
+        "cutoff-metrics",
+        help="retrieval/parent-метрики @k из готовых артефактов (без поиска)",
+    )
+    cutoff_metrics.add_argument(
+        "--run-id",
+        required=True,
+        help="идентификатор прогона (или несколько через запятую)",
+    )
+    cutoff_metrics.add_argument(
+        "--top-k",
+        default="20",
+        metavar="LIST",
+        help="срезы retrieval через запятую (default: 20)",
+    )
+    cutoff_metrics.add_argument(
+        "--results",
+        type=Path,
+        default=None,
+        help="каталог результатов (default: eval/results)",
+    )
+    cutoff_metrics.add_argument(
+        "--datasets",
+        type=Path,
+        default=None,
+        help="каталог chunks/ (default: eval/datasets/local)",
+    )
+
+    rerank_metrics = subparsers.add_parser(
+        "rerank-metrics",
+        help="nDCG/Recall/MRR/Precision реранкера при срезах 10/5/3 "
+        "(из rerank.json, без перезапуска)",
+    )
+    rerank_metrics.add_argument(
+        "--run-id",
+        required=True,
+        help="идентификатор прогона с rerank.json в eval/results/<run_id>",
+    )
+    rerank_metrics.add_argument(
+        "--top-k",
+        default="10,5,3",
+        metavar="LIST",
+        help="срезы выдачи через запятую (default: 10,5,3)",
+    )
+    rerank_metrics.add_argument(
+        "--results",
+        type=Path,
+        default=None,
+        help="каталог результатов (default: eval/results)",
+    )
+    rerank_metrics.add_argument(
+        "--datasets",
+        type=Path,
+        default=None,
+        help="каталог chunks/ (default: eval/datasets/local)",
     )
 
     report = subparsers.add_parser(
@@ -1984,6 +2043,97 @@ def _run_parent_eval(
     return EXIT_OK
 
 
+def _run_cutoff_metrics(
+    run_ids: str,
+    *,
+    top_k: str,
+    results: Path | None,
+    datasets: Path | None,
+) -> int:
+    """Дополняет прогоны метриками ``@k`` из готовых артефактов (E6-T2).
+
+    Поиск не выполняется: читаются ``per_query.jsonl`` (хиты с рангами) и
+    ``chunks/*.json`` E2. ``per_query.jsonl`` не изменяется; ``metrics.csv``
+    дописывается только недостающими строками ``k``; ``run.json`` получает
+    ``metrics.retrieval[mode].overall`` и ``metrics.parent[mode].overall``.
+    """
+    from eval.harness.cutoffs import (
+        apply_retrieval_cutoffs,
+        parse_ks,
+    )
+
+    results_dir = Path(results) if results is not None else _default_results_dir()
+    datasets_dir = (
+        Path(datasets) if datasets is not None else _default_datasets_dir()
+    )
+    ks = parse_ks(top_k)
+    identifiers = [part.strip() for part in str(run_ids).split(",") if part.strip()]
+    if not identifiers:
+        raise ValueError("run-id must not be empty")
+    for run_id in identifiers:
+        applied = apply_retrieval_cutoffs(
+            results_dir / run_id, datasets_dir=datasets_dir, ks=ks
+        )
+        parts: list[str] = []
+        for mode, values in applied["modes"].items():
+            retrieval = values["retrieval"]
+            parent = values["parent"]
+            parts.append(
+                f"{mode} ndcg@{ks[0]}={retrieval.get(f'ndcg@{ks[0]}', 0.0):.3f} "
+                f"mrr@{ks[0]}={retrieval.get(f'mrr@{ks[0]}', 0.0):.3f} "
+                f"parent_recall@{ks[0]}="
+                f"{parent.get(f'parent_recall@{ks[0]}', 0.0):.3f} "
+                f"answer_containment@{ks[0]}="
+                f"{parent.get(f'answer_containment@{ks[0]}', 0.0):.3f}"
+            )
+        print(
+            "eval cutoff-metrics ok: "
+            f"run_id={run_id} chunker={applied['chunker']} "
+            f"ks={list(ks)} csv_rows_added={applied['metrics_csv_rows_added']} "
+            + " | ".join(parts)
+            + f" → {results_dir / run_id}"
+        )
+    return EXIT_OK
+
+
+def _run_rerank_metrics(
+    run_id: str,
+    *,
+    top_k: str,
+    results: Path | None,
+    datasets: Path | None,
+) -> int:
+    """Считает срезы реранкера из ``rerank.json`` без повторного прогона.
+
+    Пишет ``rerank_cutoffs.json``/``.csv`` и ``rerank.by_cutoff`` в
+    ``run.json``; ``rerank.json`` не изменяется.
+    """
+    from eval.harness.cutoffs import apply_rerank_cutoffs, parse_ks
+
+    results_dir = Path(results) if results is not None else _default_results_dir()
+    datasets_dir = (
+        Path(datasets) if datasets is not None else _default_datasets_dir()
+    )
+    ks = parse_ks(top_k)
+    payload = apply_rerank_cutoffs(
+        results_dir / run_id, datasets_dir=datasets_dir, ks=ks
+    )
+    parts: list[str] = []
+    for row in payload["by_candidate_k"]:
+        parts.append(
+            f"c={row['candidate']} k={row['k']} "
+            f"ndcg={row['ndcg']:.4f} recall={row['recall']:.4f} "
+            f"mrr={row['mrr']:.4f} precision={row['precision']:.4f}"
+        )
+    print(
+        "eval rerank-metrics ok: "
+        f"run_id={run_id} top_k={list(ks)} points={len(payload['points'])} "
+        + " | ".join(parts)
+        + f" → {Path(payload['artifacts']['json'])}"
+    )
+    return EXIT_OK
+
+
 def _latest_semantic_run(results_dir: Path) -> Mapping[str, Any] | None:
     """Последний ``run.json`` semantic-абляции (только чтение, REQ-20)."""
     from eval.io.jsonl import read_json
@@ -2246,6 +2396,15 @@ def _run_report(
     if rerank is None:
         rerank = _latest_artifact(results_dir, "rerank.json")
 
+    rerank_cutoffs: Mapping[str, Any] | None = None
+    cutoffs_path = run_dir / "rerank_cutoffs.json"
+    if cutoffs_path.is_file():
+        loaded_cutoffs = read_json(cutoffs_path)
+        if isinstance(loaded_cutoffs, Mapping):
+            rerank_cutoffs = loaded_cutoffs
+    if rerank_cutoffs is None:
+        rerank_cutoffs = _latest_artifact(results_dir, "rerank_cutoffs.json")
+
     semantic_ablation = _latest_semantic_run(results_dir)
     rubq = _latest_rubq(results_dir)
     reproducibility = _warm_reproducibility(results_dir, run)
@@ -2288,6 +2447,7 @@ def _run_report(
         semantic_ablation=semantic_ablation,
         rubq=rubq,
         rerank=rerank,
+        rerank_cutoffs=rerank_cutoffs,
         ci95=ci95,
         failures=failures,
         reproducibility=reproducibility,
@@ -2676,6 +2836,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 results=args.results,
                 datasets=args.datasets,
                 labels=args.labels,
+            )
+        if args.command == "cutoff-metrics":
+            return _run_cutoff_metrics(
+                args.run_id,
+                top_k=args.top_k,
+                results=args.results,
+                datasets=args.datasets,
+            )
+        if args.command == "rerank-metrics":
+            return _run_rerank_metrics(
+                args.run_id,
+                top_k=args.top_k,
+                results=args.results,
+                datasets=args.datasets,
             )
         if args.command == "report":
             return _run_report(

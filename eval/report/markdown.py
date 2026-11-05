@@ -39,6 +39,7 @@ REQUIRED_SECTIONS: Final[tuple[str, ...]] = (
     "Абляция `hnsw_ef` (не прод-путь)",
     "Абляция `semantic` (не прод-путь)",
     "Слой 3 — достаточность контекста",
+    "Срезы выдачи",
     "Реранк",
     "RuBQ 2.0",
     "CI 95%",
@@ -642,6 +643,126 @@ def _parent_mode_lines(run: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _cutoff_lines(
+    run: Mapping[str, Any],
+    rerank: Mapping[str, Any] | None,
+    rerank_cutoffs: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Секция «Срезы выдачи»: retrieval ``@10`` vs ``@20`` и срезы реранкера.
+
+    Числа берутся из ``run.json`` (``metrics.retrieval``/``metrics.parent``)
+    и ``rerank.json`` (``by_cutoff``) без пересчёта. Срез ``k`` — глубина
+    выдачи: он не меняет ``rerank_ms``, потому что latency зависит от числа
+    кандидатов, а не от того, сколько хитов показать.
+    """
+    lines: list[str] = []
+    metrics = run.get("metrics") if isinstance(run.get("metrics"), Mapping) else {}
+    retrieval = metrics.get("retrieval") if isinstance(metrics, Mapping) else None
+    parent = metrics.get("parent") if isinstance(metrics, Mapping) else None
+    modes = [
+        str(mode)
+        for mode in (run.get("modes") or ())
+        if isinstance(retrieval, Mapping) and str(mode) in retrieval
+    ]
+    if not modes and isinstance(retrieval, Mapping):
+        modes = sorted(str(mode) for mode in retrieval)
+    if isinstance(parent, Mapping):
+        for mode in parent:
+            if str(mode) not in modes:
+                modes.append(str(mode))
+    if modes:
+        retrieval_keys = {
+            str(key)
+            for mode in modes
+            for key in (((retrieval or {}).get(mode) or {}).get("overall") or {})
+        }
+        parent_keys = (
+            {
+                str(key)
+                for mode in parent
+                for key in ((parent.get(mode) or {}).get("overall") or {})
+            }
+            if isinstance(parent, Mapping)
+            else set()
+        )
+        entries: list[tuple[str, str]] = []
+        for name in ("recall", "ndcg", "mrr", "precision"):
+            for k in (10, 20):
+                key = f"{name}@{k}"
+                if key in retrieval_keys:
+                    entries.append((key, "retrieval"))
+        for name in ("parent_recall", "answer_containment"):
+            for k in (10, 20):
+                key = f"{name}@{k}"
+                if key in parent_keys:
+                    entries.append((key, "parent"))
+        if entries:
+            lines.extend(
+                [
+                    "**Retrieval: `@10` vs `@20` (macro по вопросам).**",
+                    "",
+                    "| Метрика | " + " | ".join(modes) + " |",
+                    "|---|" + "---|" * len(modes),
+                ]
+            )
+            for key, source_name in entries:
+                source = parent if source_name == "parent" else retrieval
+                cells = []
+                for mode in modes:
+                    overall = ((source or {}).get(mode) or {}).get("overall") or {}
+                    cells.append(_number(overall.get(key)))
+                lines.append(f"| {key} | " + " | ".join(cells) + " |")
+            lines.append("")
+
+    by_cutoff = None
+    if isinstance(rerank_cutoffs, Mapping):
+        by_cutoff = rerank_cutoffs.get("by_candidate_k")
+    if by_cutoff is None and isinstance(rerank, Mapping):
+        by_cutoff = rerank.get("by_cutoff")
+        if by_cutoff is None:
+            by_cutoff = rerank.get("by_candidate_k")
+        section = rerank.get("rerank")
+        if by_cutoff is None and isinstance(section, Mapping):
+            by_cutoff = section.get("by_cutoff")
+    if isinstance(by_cutoff, Sequence) and not isinstance(by_cutoff, (str, bytes)):
+        rows = [row for row in by_cutoff if isinstance(row, Mapping)]
+        if rows:
+            lines.extend(
+                [
+                    "**Реранк: качество при срезах выдачи (кандидат × k).**",
+                    "",
+                    "| candidate | k | nDCG@k | Recall@k | MRR@k | "
+                    "Precision@k | questions |",
+                    "|---:|---:|---:|---:|---:|---:|---:|",
+                ]
+            )
+            for row in rows:
+                cells = [
+                    _number(row.get("candidate")),
+                    _number(row.get("k")),
+                    _number(row.get("ndcg")),
+                    _number(row.get("recall")),
+                    _number(row.get("mrr")),
+                    _number(row.get("precision")),
+                    _number(row.get("questions")),
+                ]
+                lines.append("| " + " | ".join(cells) + " |")
+            lines.append("")
+    if lines:
+        from eval.harness.cutoffs import LATENCY_NOTE
+
+        lines.extend(
+            [
+                f"> **Пометка:** {LATENCY_NOTE}.",
+                "> Срез `k` не влияет на `rerank_ms`, но напрямую влияет на "
+                "качество выдачи: nDCG/Recall/Precision считаются по первым "
+                "`k` хитам уже полученного ранжирования.",
+            ]
+        )
+        return lines
+    return [NOT_RUN_ARTIFACT]
+
+
 def _failure_lines(
     run: Mapping[str, Any],
     failures: Sequence[Mapping[str, Any]] | None = None,
@@ -1144,6 +1265,7 @@ def render_report(
     semantic_ablation: Mapping[str, Any] | None = None,
     rubq: Mapping[str, Any] | None = None,
     rerank: Mapping[str, Any] | None = None,
+    rerank_cutoffs: Mapping[str, Any] | None = None,
     ci95: Sequence[Mapping[str, Any]] | None = None,
     failures: Sequence[Mapping[str, Any]] | None = None,
     reproducibility: Mapping[str, Any] | None = None,
@@ -1162,6 +1284,8 @@ def render_report(
         rubq: ``rubq``-секция ``run.json`` baseline (E4-T2); ``None`` —
             пометка «не выполнялось». Не смешивается с локальными метриками.
         rerank: содержимое ``rerank.json`` (E4-T3): 9 точек, бюджет-гард.
+        rerank_cutoffs: ``rerank_cutoffs.json`` (E6-T2): срезы 10/5/3;
+            ``None`` — секция берёт ``by_cutoff`` из ``rerank``.
         ci95: строки bootstrap CI локальных метрик (:mod:`eval.report.ci`).
         failures: строки ``failures.jsonl`` для секции «Ошибки».
         reproducibility: ``reproducibility`` warm-прогона того же
@@ -1229,6 +1353,7 @@ def render_report(
         semantic_ablation
     )
     sections["Слой 3 — достаточность контекста"] = _parent_mode_lines(run)
+    sections["Срезы выдачи"] = _cutoff_lines(run, rerank, rerank_cutoffs)
     sections["Реранк"] = _rerank_lines(rerank)
     sections["RuBQ 2.0"] = _rubq_lines(rubq)
     sections["CI 95%"] = _ci_lines(ci95)

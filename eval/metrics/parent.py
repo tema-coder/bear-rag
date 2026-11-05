@@ -47,8 +47,9 @@ __all__ = [
     "parent_recall_at_k",
 ]
 
-#: k для parent-метрик в отчёте (REQ-9: ``ParentRecall@1/5/10``).
-PARENT_KS: Final[tuple[int, ...]] = (1, 5, 10)
+#: k для parent-метрик в отчёте (REQ-9: ``ParentRecall@1/5/10``;
+#: ``@20`` добавлен запросом владельца E6-T2).
+PARENT_KS: Final[tuple[int, ...]] = (1, 5, 10, 20)
 
 
 @dataclass(frozen=True, slots=True)

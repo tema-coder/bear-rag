@@ -24,7 +24,7 @@ RRF, ни пересчёта скоров: харнесс передаёт уж�
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import log2
 from types import MappingProxyType
 from typing import Final
@@ -40,6 +40,7 @@ from eval.metrics.models import (
 
 __all__ = [
     "MRR_K",
+    "MRR_KS",
     "NDCG_KS",
     "RetrievalMetrics",
     "evaluate_retrieval",
@@ -56,15 +57,19 @@ NDCG_KS: Final[tuple[int, ...]] = (5, 10)
 #: k для MRR в отчёте (REQ-8: ``MRR@10``).
 MRR_K: Final[int] = 10
 
+#: k для MRR по умолчанию: канонический ``MRR@10`` (срезы ``@20`` — E6-T2).
+MRR_KS: Final[tuple[int, ...]] = (MRR_K,)
+
 
 @dataclass(frozen=True, slots=True)
 class RetrievalMetrics:
     """Macro-средние retrieval-метрики слоя 2 (REQ-8).
 
     ``recall_at``/``precision_at`` — по всем ``ks`` прогона, ``ndcg_at`` — по
-    ``NDCG_KS``, ``mrr_at_10`` — одно число. ``by_format``/``by_document`` —
-    те же метрики, сгруппированные по внешним меткам вопросов; группы с одним
-    наблюдением помечаются в отчёте как направление, а не вывод (ТЗ §3).
+    запрошенным ``k`` nDCG, ``mrr_at`` — по запрошенным ``k`` MRR
+    (канонически ``mrr@10``). ``by_format``/``by_document`` — те же метрики,
+    сгруппированные по внешним меткам вопросов; группы с одним наблюдением
+    помечаются в отчёте как направление, а не вывод (ТЗ §3).
 
     Отображения обёрнуты в ``MappingProxyType`` и не меняются после создания.
     """
@@ -76,6 +81,8 @@ class RetrievalMetrics:
     mrr_at_10: float
     by_format: Mapping[str, Mapping[str, float]]
     by_document: Mapping[str, Mapping[str, float]]
+    #: ``k → MRR``; пустая карта означает «только ``MRR@MRR_K``».
+    mrr_at: Mapping[int, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -91,6 +98,12 @@ class RetrievalMetrics:
         object.__setattr__(
             self, "ndcg_at", MappingProxyType(dict(sorted(self.ndcg_at.items())))
         )
+        mrr_at = dict(self.mrr_at) or {MRR_K: float(self.mrr_at_10)}
+        object.__setattr__(
+            self, "mrr_at", MappingProxyType(dict(sorted(mrr_at.items())))
+        )
+        if MRR_K in mrr_at:
+            object.__setattr__(self, "mrr_at_10", float(mrr_at[MRR_K]))
         object.__setattr__(
             self, "by_format", _freeze_groups(self.by_format)
         )
@@ -110,7 +123,8 @@ class RetrievalMetrics:
             result[f"precision@{k}"] = float(value)
         for k, value in self.ndcg_at.items():
             result[f"ndcg@{k}"] = float(value)
-        result[f"mrr@{MRR_K}"] = float(self.mrr_at_10)
+        for k, value in self.mrr_at.items():
+            result[f"mrr@{k}"] = float(value)
         return result
 
 
@@ -285,10 +299,12 @@ def evaluate_retrieval(
     index: CorpusIndex,
     ks: Sequence[int] = (1, 5, 10, 20),
     *,
+    ndcg_ks: Sequence[int] = NDCG_KS,
+    mrr_ks: Sequence[int] = MRR_KS,
     by_format: Mapping[str, str] | None = None,
     by_document: Mapping[str, str] | None = None,
 ) -> RetrievalMetrics:
-    """Macro-средние ``Recall@k``, ``Precision@k``, ``nDCG@5/10``, ``MRR@10``.
+    """Macro-средние ``Recall@k``, ``Precision@k``, ``nDCG@k``, ``MRR@k``.
 
     Args:
         questions: принятые эталонные вопросы (порядок не важен).
@@ -297,6 +313,9 @@ def evaluate_retrieval(
             запроса не обнуляет прогон (REQ-16), а видна как нулевые метрики.
         index: снимок корпуса для ``N_rel`` в nDCG.
         ks: значения ``k`` для Recall/Precision (по умолчанию из REQ-8).
+        ndcg_ks: значения ``k`` для nDCG (по умолчанию ``NDCG_KS``).
+        mrr_ks: значения ``k`` для MRR (по умолчанию ``MRR_KS = (10,)``);
+            срезы ``@20`` передаются явно (E6-T2), чтобы не менять канон.
         by_format: ``question_id → формат`` для разбивки (REQ-8).
         by_document: ``question_id → document_id`` для разбивки.
 
@@ -305,15 +324,18 @@ def evaluate_retrieval(
 
     Raises:
         TypeError: вопрос/хиты/индекс не того типа.
-        ValueError: ``k <= 0`` или ``ks`` пуст.
+        ValueError: ``k <= 0`` или любой из списков ``k`` пуст.
         EvalDataError: повтор ``question_id`` или немонотонные ранги хитов.
     """
     index = _require_index(index)
     ks = tuple(ks)
-    if not ks:
-        raise ValueError("ks must not be empty")
-    for k in ks:
-        validate_k(k)
+    ndcg_ks = tuple(ndcg_ks)
+    mrr_ks = tuple(mrr_ks)
+    for name, values in (("ks", ks), ("ndcg_ks", ndcg_ks), ("mrr_ks", mrr_ks)):
+        if not values:
+            raise ValueError(f"{name} must not be empty")
+        for k in values:
+            validate_k(k)
     if not isinstance(hits_by_question, Mapping):
         raise TypeError("hits_by_question must be a Mapping[question_id, hits]")
 
@@ -330,12 +352,14 @@ def evaluate_retrieval(
             row[f"recall@{k}"] = recall_at_k(hits, gold, k)
         for k in ks:
             row[f"precision@{k}"] = precision_at_k(hits, gold, k)
-        for k in NDCG_KS:
+        for k in ndcg_ks:
             row[f"ndcg@{k}"] = ndcg_at_k(hits, gold, k, index)
-        row[f"mrr@{MRR_K}"] = mrr_at_k(hits, gold, MRR_K)
+        for k in mrr_ks:
+            row[f"mrr@{k}"] = mrr_at_k(hits, gold, k)
         per_question[gold.question_id] = row
 
     rows = tuple(per_question.values())
+    mrr_at = {k: _mean([row[f"mrr@{k}"] for row in rows]) for k in mrr_ks}
 
     return RetrievalMetrics(
         questions=len(per_question),
@@ -343,8 +367,9 @@ def evaluate_retrieval(
         precision_at={
             k: _mean([row[f"precision@{k}"] for row in rows]) for k in ks
         },
-        ndcg_at={k: _mean([row[f"ndcg@{k}"] for row in rows]) for k in NDCG_KS},
-        mrr_at_10=_mean([row[f"mrr@{MRR_K}"] for row in rows]),
+        ndcg_at={k: _mean([row[f"ndcg@{k}"] for row in rows]) for k in ndcg_ks},
+        mrr_at_10=mrr_at.get(MRR_K, 0.0),
+        mrr_at=mrr_at,
         by_format=_group_means(per_question, by_format),
         by_document=_group_means(per_question, by_document),
     )

@@ -44,6 +44,7 @@ from eval.metrics.parent import (
 )
 from eval.metrics.retrieval import (
     MRR_K,
+    MRR_KS,
     NDCG_KS,
     RetrievalMetrics,
     evaluate_retrieval,
@@ -56,6 +57,7 @@ from eval.metrics.retrieval import (
 
 __all__ = [
     "MRR_K",
+    "MRR_KS",
     "NDCG_KS",
     "PARENT_KS",
     "CorpusChunk",
