@@ -118,6 +118,18 @@ def test_sparse_vector_format_is_canonical(tmp_path: Path, monkeypatch) -> None:
     assert adapter.output_dim == 16
 
 
+def test_info_reports_env_sparse_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E7-T2: run.json получает ``sparse_revision`` локального снапшота из ENV."""
+    adapter = _adapter(tmp_path, monkeypatch)
+    monkeypatch.setenv("SPARSE_REVISION", "local-94182ad48de5")
+    assert adapter.info().revision == "local-94182ad48de5"
+
+    monkeypatch.delenv("SPARSE_REVISION")
+    assert adapter.info().revision is None
+
+
 def test_encode_batch_preserves_order_and_empty_text(tmp_path: Path, monkeypatch) -> None:
     adapter = _adapter(tmp_path, monkeypatch)
 

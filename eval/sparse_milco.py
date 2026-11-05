@@ -333,18 +333,24 @@ class MilcoSparseEncoder(SparseEncoder):
         return None if value is None else str(value)
 
     def info(self) -> ModelInfo:
-        """Метаданные модели; до загрузки ``loaded=False`` и без torch."""
+        """Метаданные модели; до загрузки ``loaded=False`` и без torch.
+
+        ``revision`` берётся из ``SPARSE_REVISION`` (``local-<sha12>`` локального
+        снапшота): так ``run.json`` фиксирует ту же ревизию, что входит в
+        ``config_hash``, даже когда адаптер не ходит в hub за commit-hash.
+        """
         loaded = self._model is not None
         device = (
             str(getattr(self._model, "device", self._device_requested))
             if loaded
             else self._device_requested
         )
+        revision = (os.environ.get("SPARSE_REVISION") or "").strip() or None
         return ModelInfo(
             role="sparse",
             provider="milco",
             model_name=self._model_ref,
-            revision=None,
+            revision=revision,
             dimension=self._output_dim,
             device=device,
             dtype="float32",

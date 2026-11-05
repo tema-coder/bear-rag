@@ -283,6 +283,44 @@ def test_config_hash_changes_with_model_env(env: dict[str, str]) -> None:
     assert config_hash(EvalConfig(), env) != base
 
 
+def test_config_hash_differs_for_sparse_models() -> None:
+    """E7-T2: opensearch / milco_300m / milco_650m → три разных ``config_hash``.
+
+    Хеш уже включает ``SPARSE_MODEL_NAME``/``SPARSE_REVISION`` (REQ-11), поэтому
+    три sparse-модели получают разные коллекции ``rag_eval_<hash>`` без правок
+    хешера. Revision — ``local-<weights_sha256[:12]>`` локального снапшота.
+    """
+    variants = {
+        "opensearch": {
+            "SPARSE_MODEL_NAME": (
+                "opensearch-project/opensearch-neural-sparse-encoding-multilingual-v1"
+            ),
+            "SPARSE_REVISION": "main",
+        },
+        "milco_300m": {
+            "SPARSE_MODEL_NAME": "milco_300m",
+            "SPARSE_REVISION": "local-f2dcb75387b6",
+        },
+        "milco_650m": {
+            "SPARSE_MODEL_NAME": "milco_650m",
+            "SPARSE_REVISION": "local-94182ad48de5",
+        },
+    }
+    digests = {
+        name: config_hash(EvalConfig(), env) for name, env in variants.items()
+    }
+    assert len(set(digests.values())) == 3
+    payloads = {
+        name: eval_config._hash_payload(EvalConfig(), env)["sparse_model"]
+        for name, env in variants.items()
+    }
+    assert payloads == {
+        "opensearch": variants["opensearch"]["SPARSE_MODEL_NAME"],
+        "milco_300m": "milco_300m",
+        "milco_650m": "milco_650m",
+    }
+
+
 def test_config_hash_changes_with_collection_schema(monkeypatch) -> None:
     base = config_hash(EvalConfig(), {})
     patched = collection_schema()
