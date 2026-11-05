@@ -63,7 +63,22 @@ def _build_dense_provider(settings: Settings) -> EmbeddingProvider:
 
 
 def _build_sparse_provider(settings: Settings) -> SparseEncoder:
-    """Sparse-энкодер по локальным настройкам (импорт фабрики — при вызове)."""
+    """Sparse-энкодер по локальным настройкам (импорт фабрики — при вызове).
+
+    MILCO выбирается по имени/пути ``SPARSE_MODEL_NAME``
+    (``300m``/``650m``/``milco_*``/``omai-research/milco-*``): адаптер
+    :class:`eval.sparse_milco.MilcoSparseEncoder` не меняет прод-фабрику
+    ``rag_parser``. Остальные имена идут прежним путём.
+    """
+    name = str(settings.SPARSE_MODEL_NAME)
+    from eval.sparse_milco import MilcoSparseEncoder, is_milco_model
+
+    if is_milco_model(name):
+        return MilcoSparseEncoder(
+            name,
+            max_length=int(settings.SPARSE_MAX_TOKENS),
+            batch_size=int(settings.SPARSE_BATCH_SIZE),
+        )
     from rag_parser.infrastructure.sparse.factory import build_sparse_encoder
 
     return build_sparse_encoder(settings)

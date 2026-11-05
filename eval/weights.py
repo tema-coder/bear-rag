@@ -108,10 +108,42 @@ def _revision_ref(repo_dir: Path) -> str | None:
     return value or None
 
 
+def _local_fingerprint(directory: Path, model_name: str) -> dict[str, Any] | None:
+    """Отпечаток локального каталога модели (без HF-схемы ``snapshots``).
+
+    Локальные снапшоты MILCO лежат прямо в каталоге (``pytorch_model.bin`` и
+    конфиги), а не в hub-кэше ``models--org--name/snapshots/<sha>``. Хеш
+    считается по тем же правилам, что и для hub-снапшота: ``files`` —
+    ``basename → sha256``, ``weights_sha256`` — sha256 по отсортированным
+    парам. ``revision_ref`` у локального каталога отсутствует.
+    """
+    root = directory.expanduser()
+    if not root.is_dir():
+        return None
+    files = {
+        path.name: _sha256_file(path)
+        for path in root.iterdir()
+        if path.is_file()
+    }
+    if not files:
+        return None
+    return {
+        "model": model_name,
+        "snapshot": root.name,
+        "revision_ref": None,
+        "files": files,
+        "weights_sha256": _weights_digest(files),
+    }
+
+
 def weights_fingerprint(
     model_name: str, *, cache_dir: str | Path | None = None
 ) -> dict[str, Any] | None:
     """Фиксирует фактические веса модели из локального HF-кэша.
+
+    Если ``model_name`` — путь к существующему каталогу с файлами модели
+    (локальный снапшот MILCO), хешируется он, а не hub-кэш. Сеть не
+    используется ни в одном случае.
 
     Args:
         model_name: имя модели как в ``Settings`` (``org/name``).
@@ -132,6 +164,12 @@ def weights_fingerprint(
     if not name:
         _warn(name, "empty model name; weights not recorded")
         return None
+
+    local = Path(name).expanduser()
+    if local.is_dir():
+        fingerprint = _local_fingerprint(local, name)
+        if fingerprint is not None:
+            return fingerprint
 
     repo_dir = _hub_cache_dir(cache_dir) / _repo_dirname(name)
     snapshot = _latest_snapshot(repo_dir)

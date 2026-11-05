@@ -859,6 +859,118 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="каталог результатов eval/results (default: eval/results)",
     )
+
+    milco = subparsers.add_parser(
+        "milco",
+        help="MILCO: offline preflight 300m/650m (E7-T1)",
+    )
+    milco_sub = milco.add_subparsers(dest="milco_command", required=True)
+    milco_preflight = milco_sub.add_parser(
+        "preflight",
+        help="структура+sha256, загрузка, sanity, детерминизм, latency 100 пассажей",
+    )
+    milco_preflight.add_argument(
+        "--model",
+        default="all",
+        choices=("300m", "650m", "all"),
+        help="какая модель: 300m, 650m или обе (default: all)",
+    )
+    milco_preflight.add_argument(
+        "--device",
+        default="auto",
+        choices=("auto", "cpu", "cuda"),
+        help="устройство загрузки (default: auto: cuda, если доступна)",
+    )
+    milco_preflight.add_argument(
+        "--max-length",
+        type=int,
+        default=512,
+        help="предел токенов при замерах (default: 512)",
+    )
+    milco_preflight.add_argument(
+        "--passages",
+        type=int,
+        default=100,
+        help="число пассажей для p50/p95 (default: 100)",
+    )
+    milco_preflight.add_argument(
+        "--datasets",
+        type=Path,
+        default=None,
+        help="каталог chunks/ (default: eval/datasets/local/chunks)",
+    )
+    milco_preflight.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="каталог отчётов (default: eval/results)",
+    )
+
+    sparse_only = subparsers.add_parser(
+        "sparse-only",
+        help="абляция только по sparse-вектору прямыми query_points "
+        "(не прод-путь, E7-T1)",
+    )
+    sparse_only.add_argument(
+        "--model",
+        required=True,
+        help="MILCO: 300m, 650m, milco_650m или omai-research/milco-*",
+    )
+    sparse_only.add_argument(
+        "--chunker",
+        default="recursive",
+        choices=CHUNKERS,
+        help="конфиг чанкинга проиндексированной коллекции (default: recursive)",
+    )
+    sparse_only.add_argument(
+        "--design",
+        default=None,
+        metavar="COLLECTION",
+        help="явное имя rag_eval_* коллекции (default: из index run)",
+    )
+    sparse_only.add_argument(
+        "--device",
+        default="auto",
+        choices=("auto", "cpu", "cuda"),
+        help="устройство MILCO-энкодера (default: auto)",
+    )
+    sparse_only.add_argument(
+        "--top-k",
+        type=int,
+        default=20,
+        help="глубина sparse-выдачи (default: 20)",
+    )
+    sparse_only.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="взять первые N вопросов (smoke/отладка)",
+    )
+    sparse_only.add_argument(
+        "--index-run",
+        type=Path,
+        default=None,
+        help="каталог (или run.json) прогона индексации "
+        "(default: последний для чанкера)",
+    )
+    sparse_only.add_argument(
+        "--labels",
+        type=Path,
+        default=None,
+        help="labels.jsonl (default: eval/datasets/local/labels.jsonl)",
+    )
+    sparse_only.add_argument(
+        "--datasets",
+        type=Path,
+        default=None,
+        help="каталог chunks/ (default: eval/datasets/local)",
+    )
+    sparse_only.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="каталог результатов eval/results (default: eval/results)",
+    )
     return parser
 
 
@@ -1679,6 +1791,206 @@ def _run_hnsw_ef(
         f"queries={result.run['queries_total']} "
         + " | ".join(parts)
         + f" → {result.out_dir}"
+    )
+    return EXIT_OK
+
+
+def _run_milco_preflight(
+    model: str,
+    *,
+    device: str,
+    max_length: int,
+    passages: int,
+    datasets: Path | None,
+    out: Path | None,
+) -> int:
+    """Preflight MILCO: одна модель или обе (каждая — в своём процессе)."""
+    from eval.harness.milco_preflight import merge_preflight, run_preflight
+
+    results_dir = Path(out) if out is not None else _default_results_dir()
+    aliases = ("300m", "650m") if model == "all" else (model,)
+    if model == "all":
+        import subprocess
+
+        repo_root = Path(__file__).resolve().parents[1]
+        for alias in aliases:
+            command = [
+                sys.executable,
+                "-m",
+                "eval",
+                "milco",
+                "preflight",
+                "--model",
+                alias,
+                "--device",
+                device,
+                "--max-length",
+                str(max_length),
+                "--passages",
+                str(passages),
+                "--out",
+                str(results_dir),
+            ]
+            if datasets is not None:
+                command.extend(["--datasets", str(datasets)])
+            subprocess.run(
+                command, cwd=str(repo_root), check=False, env=dict(os.environ)
+            )
+        reports: list[Mapping] = []
+        for alias in aliases:
+            path = results_dir / f"milco_preflight_{alias}.json"
+            try:
+                reports.append(json.loads(path.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError):
+                reports.append(
+                    {
+                        "model_alias": alias,
+                        "status": "unavailable",
+                        "error": "preflight report is missing",
+                    }
+                )
+        payload = merge_preflight(reports, out_path=results_dir / "milco_preflight.json")
+        for alias, report in payload["models"].items():
+            if report.get("status") == "ok":
+                print(
+                    f"milco preflight {alias}: ok device={report.get('device')} "
+                    f"p50={report.get('latency', {}).get('p50_ms')}ms "
+                    f"p95={report.get('latency', {}).get('p95_ms')}ms "
+                    f"terms={report.get('terms', {}).get('mean_nonzero_terms')} "
+                    f"rss={report.get('peak_rss_mb')}MB vram={report.get('peak_vram_mb')}MB"
+                )
+            else:
+                print(
+                    f"milco preflight {alias}: {report.get('status')} "
+                    f"({report.get('error_type')})"
+                )
+        print(f"→ {results_dir / 'milco_preflight.json'}")
+        return EXIT_OK
+
+    alias = aliases[0]
+    report = run_preflight(
+        alias,
+        out_dir=results_dir,
+        device=device,
+        max_length=max_length,
+        passages=passages,
+        datasets_dir=datasets,
+    )
+    if report.get("status") != "ok":
+        print(
+            f"milco preflight {alias}: {report.get('status')}: "
+            f"{report.get('error')}"
+        )
+        return EXIT_FAILURE
+    print(
+        f"milco preflight {alias}: ok device={report.get('device')} "
+        f"load={report.get('load_seconds')}s "
+        f"p50={report.get('latency', {}).get('p50_ms')}ms "
+        f"p95={report.get('latency', {}).get('p95_ms')}ms "
+        f"terms={report.get('terms', {}).get('mean_nonzero_terms')} "
+        f"rss={report.get('peak_rss_mb')}MB vram={report.get('peak_vram_mb')}MB "
+        f"→ {results_dir / ('milco_preflight_' + alias + '.json')}"
+    )
+    return EXIT_OK
+
+
+def _run_sparse_only(
+    model: str,
+    *,
+    chunker: str,
+    design: str | None,
+    device: str,
+    top_k: int,
+    limit: int | None,
+    index_run: Path | None,
+    labels: Path | None,
+    datasets: Path | None,
+    out: Path | None,
+) -> int:
+    """Sparse-only абляция прямыми ``query_points`` (``not_prod_path=true``)."""
+    from dataclasses import replace as dataclass_replace
+
+    from eval.errors import EvalDataError
+    from eval.harness.retrieval import load_corpus_index, load_queries
+    from eval.harness.sparse_only import run_sparse_only
+    from eval.io.jsonl import read_json
+    from eval.runtime import set_offline_env
+    from eval.sparse_milco import resolve_milco_model
+    from eval.store import build_eval_client
+    from eval.store.stack import build_eval_stack
+    from rag_parser.core.ports import RetrievalFilters
+
+    set_offline_env()
+    os.environ["MILCO_DEVICE"] = device
+    config = _index_config(None, datasets, out)
+    if labels is not None:
+        config = dataclass_replace(config, labels_path=Path(labels))
+
+    if index_run is None:
+        _, index_run_path, index_run_data = _find_index_run(
+            config.paths.results, chunker
+        )
+    else:
+        index_run_path = Path(index_run)
+        if index_run_path.is_dir():
+            index_run_path = index_run_path / "run.json"
+        index_run_data = read_json(index_run_path)
+        if not isinstance(index_run_data, Mapping):
+            raise EvalDataError("index run.json must be an object")
+    collection = str(
+        design or index_run_data.get("collection_name") or ""
+    )
+    if not collection:
+        raise EvalDataError("index run.json is missing 'collection_name'")
+
+    settings = _settings()
+    local_settings = settings.model_copy(
+        update={"SPARSE_MODEL_NAME": resolve_milco_model(model)}
+    )
+    client = build_eval_client(settings)
+    try:
+        stack = build_eval_stack(
+            local_settings,
+            client=client,
+            collection=collection,
+            chunker=chunker,
+        )
+        filters = RetrievalFilters.scoped(
+            str(index_run_data["session_id"]),
+            str(index_run_data["tenant_id"]),
+            str(index_run_data["space_id"]),
+        )
+        queries = load_queries(config, limit=limit)
+        corpus_index = load_corpus_index(
+            config.paths.datasets / "chunks", chunker
+        )
+        result = run_sparse_only(
+            config,
+            stack=stack,
+            client=client,
+            queries=queries,
+            corpus_index=corpus_index,
+            index_run=index_run_data,
+            filters=filters,
+            results_dir=config.paths.results,
+            collection=collection,
+            top_k=top_k,
+        )
+    finally:
+        client.close()
+
+    metrics = result.run.get("metrics", {})
+    print(
+        "eval sparse-only ok: "
+        f"run_id={result.run_id} not_prod_path=true "
+        f"model={result.run.get('sparse_model')} "
+        f"queries={result.run.get('queries_total')} "
+        f"R@10={metrics.get('recall@10', 0):.3f} "
+        f"R@20={metrics.get('recall@20', 0):.3f} "
+        f"nDCG@10={metrics.get('ndcg@10', 0):.3f} "
+        f"parent@10={metrics.get('parent_recall@10', 0):.3f} "
+        f"p95_total={result.run.get('latency', {}).get('p95_total_ms')}ms "
+        f"→ {result.out_dir}"
     )
     return EXIT_OK
 
@@ -2696,6 +3008,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         command = f"collection {args.collection_command}"
     if command == "rubq":
         command = f"rubq {args.rubq_command}"
+    if command == "milco":
+        command = f"milco {args.milco_command}"
     try:
         if args.command == "smoke":
             return _run_smoke(args.out)
@@ -2787,6 +3101,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out=args.out,
                 rebuild=args.rebuild,
                 force_chunk=args.force_chunk,
+            )
+        if args.command == "milco":
+            if args.milco_command == "preflight":
+                return _run_milco_preflight(
+                    args.model,
+                    device=args.device,
+                    max_length=args.max_length,
+                    passages=args.passages,
+                    datasets=args.datasets,
+                    out=args.out,
+                )
+        if args.command == "sparse-only":
+            return _run_sparse_only(
+                args.model,
+                chunker=args.chunker,
+                design=args.design,
+                device=args.device,
+                top_k=args.top_k,
+                limit=args.limit,
+                index_run=args.index_run,
+                labels=args.labels,
+                datasets=args.datasets,
+                out=args.out,
             )
         if args.command == "hnsw-ef":
             return _run_hnsw_ef(
