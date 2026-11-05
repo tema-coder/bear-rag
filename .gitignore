@@ -60,3 +60,8 @@ eval/datasets/local/labels.jsonl
 eval/datasets/rubq2/
 eval/results/
 eval/.cache/
+
+# Локальные веса MILCO (не в git)
+milco_300m/
+milco_650m/
+milco-650m.zip
