@@ -860,6 +860,34 @@ def _parser() -> argparse.ArgumentParser:
         help="каталог результатов eval/results (default: eval/results)",
     )
 
+    rubq_sparse = rubq_sub.add_parser(
+        "sparse-only",
+        help="sparse-only выдача по RuBQ-коллекции (not_prod_path, E7-T4)",
+    )
+    rubq_sparse.add_argument(
+        "--collection",
+        required=True,
+        help="RuBQ-коллекция rag_eval_rubq_<c8>_<s8> (read-only)",
+    )
+    rubq_sparse.add_argument(
+        "--dir",
+        type=Path,
+        default=None,
+        help="каталог артефактов подвыборки (default: eval/datasets/rubq2)",
+    )
+    rubq_sparse.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="каталог результатов eval/results (default: eval/results)",
+    )
+    rubq_sparse.add_argument(
+        "--top-k",
+        type=int,
+        default=50,
+        help="глубина выдачи (default: 50, как у hybrid baseline)",
+    )
+
     milco = subparsers.add_parser(
         "milco",
         help="MILCO: offline preflight 300m/650m (E7-T1)",
@@ -2995,6 +3023,84 @@ def _run_rubq_run(
     return EXIT_OK
 
 
+def _run_rubq_sparse_only(
+    collection: str,
+    *,
+    directory: Path | None,
+    out: Path | None,
+    top_k: int,
+) -> int:
+    """Sparse-only выдача по готовой RuBQ-коллекции (``not_prod_path``).
+
+    Коллекция только читается: индексация не запускается, scope и
+    ``subset_sha256`` берутся из артефактов подвыборки. Тексты не печатаются.
+    """
+    from eval.rubq.load import load_subset
+    from eval.rubq.run import (
+        RUBQ_CHUNKER,
+        RUBQ_SESSION_ID,
+        RUBQ_SPACE_ID,
+        RUBQ_TENANT_ID,
+    )
+    from eval.rubq.sparse_only import run_rubq_sparse_only
+    from eval.runtime import set_offline_env
+    from eval.store import build_eval_client
+    from eval.store.stack import build_eval_stack
+    from rag_parser.core.ports import RetrievalFilters
+
+    set_offline_env()
+    dataset_dir = Path(directory) if directory is not None else _default_rubq_dir()
+    results_dir = Path(out) if out is not None else _default_results_dir()
+    subset = load_subset(dataset_dir)
+    settings = _settings()
+    client = build_eval_client(settings)
+    try:
+        stack = build_eval_stack(
+            settings,
+            client=client,
+            collection=collection,
+            chunker=RUBQ_CHUNKER,
+            tenant_id=RUBQ_TENANT_ID,
+            space_id=RUBQ_SPACE_ID,
+            lazy=True,
+        )
+        result = run_rubq_sparse_only(
+            subset,
+            stack=stack,
+            client=client,
+            collection=collection,
+            filters=RetrievalFilters.scoped(
+                RUBQ_SESSION_ID, RUBQ_TENANT_ID, RUBQ_SPACE_ID
+            ),
+            results_dir=results_dir,
+            top_k=top_k,
+        )
+    finally:
+        client.close()
+
+    run = result.run
+    ci = run["ci95"]
+    print(
+        "eval rubq sparse-only ok: "
+        f"run_id={result.run_id} collection={collection} "
+        f"queries={run['queries']} usable={run['usable_queries']} "
+        f"failed={run['queries_failed']} "
+        f"recall@10={run['metrics']['recall@10']:.4f} "
+        f"recall@50={run['metrics']['recall@50']:.4f} "
+        f"ndcg@10={run['metrics']['ndcg@10']:.4f} "
+        f"mrr@10={run['metrics']['mrr@10']:.4f} "
+        f"ci95_recall@10=[{ci['recall@10']['lo']:.4f},"
+        f"{ci['recall@10']['hi']:.4f}] "
+        f"not_prod_path={str(run['not_prod_path']).lower()} → {result.out_dir}"
+    )
+    isolation = run.get("isolation") or {}
+    print(
+        "eval rubq sparse-only isolation: "
+        f"other_unchanged={isolation.get('other_collections_unchanged')}"
+    )
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Точка входа CLI; возвращает код процесса (0/2/3)."""
     from rag_parser.core.errors import (
@@ -3166,6 +3272,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     cleanup=args.cleanup,
                     directory=args.dir,
                     out=args.out,
+                )
+            if args.rubq_command == "sparse-only":
+                return _run_rubq_sparse_only(
+                    args.collection,
+                    directory=args.dir,
+                    out=args.out,
+                    top_k=args.top_k,
                 )
         if args.command == "parent-eval":
             return _run_parent_eval(
