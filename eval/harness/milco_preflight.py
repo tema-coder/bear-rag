@@ -19,6 +19,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
+from eval.harness.milco_offline_check import check_offline_remote_code
 from eval.harness.retrieval import _percentile  # noqa: PLC2701 - тот же перцентиль
 from eval.runtime import peak_rss_mb, versions
 from eval.sparse_milco import (
@@ -198,6 +199,15 @@ def _latency(
     return payload, term_payload
 
 
+def _write_report(payload: Mapping[str, Any], *, out_dir: Path, alias: str) -> None:
+    """Пишет отчёт одной модели в ``out_dir`` (атомарность не требуется)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"milco_preflight_{alias}.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
 def merge_preflight(
     models: Sequence[Mapping[str, Any]], *, out_path: Path
 ) -> dict[str, Any]:
@@ -248,6 +258,29 @@ def run_preflight(
         "versions": versions(),
     }
 
+    remote_code = check_offline_remote_code(alias)
+    payload["offline_remote_code"] = remote_code
+    if remote_code["required"] and not remote_code["ok"]:
+        payload.update(
+            {
+                "status": "unavailable",
+                "reason": "missing_offline_remote_code",
+                "error_type": "MissingOfflineRemoteCode",
+                "error": (
+                    "MILCO remote code/resolved config is missing from the HF "
+                    "cache: "
+                    + "; ".join(remote_code["problems"])
+                    + ". Восстановление — разовая ручная операция владельца "
+                    "(см. eval/RUNBOOK.md, «MILCO offline remote-code»); "
+                    "сеть в eval-прогоне запрещена."
+                ),
+                "load_seconds": 0.0,
+                "peak_rss_mb": peak_rss_mb(),
+            }
+        )
+        _write_report(payload, out_dir=out_dir, alias=alias)
+        return payload
+
     if model_dir.is_dir():
         payload["structure"] = _structure(model_dir)
 
@@ -270,11 +303,7 @@ def run_preflight(
                 "peak_rss_mb": peak_rss_mb(),
             }
         )
-        out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / f"milco_preflight_{alias}.json").write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        _write_report(payload, out_dir=out_dir, alias=alias)
         return payload
 
     load_seconds = time.perf_counter() - load_started

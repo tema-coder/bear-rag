@@ -89,3 +89,44 @@ print(weights_fingerprint(str(s.EMBEDDING_MODEL_NAME)))
 print(weights_fingerprint(str(s.SPARSE_MODEL_NAME)))
 PY
 ```
+
+## MILCO offline remote-code (E7-T1b)
+
+MILCO-300m объявляет `model_type="new"` и `auto_map` на `Alibaba-NLP/new-impl`
+(+ конфиг `Alibaba-NLP/gte-multilingual-base`). Без этих файлов в HF-кэше
+preflight пишет `status="unavailable"`, `reason="missing_offline_remote_code"`.
+
+**Сеть в eval-прогоне запрещена.** Скачивание — разовая ручная операция
+владельца, выполняется вне eval-контура; в коде `eval/` сетевых вызовов нет.
+
+Восстанавливаемые файлы (ревизии фиксированы):
+
+| Репозиторий | Ревизия | Файл | sha256 |
+|---|---|---|---|
+| `Alibaba-NLP/new-impl` | `40ced75c3017eb27626c9d4ea981bde21a2662f4` | `configuration.py` | `3411088045ffb8a9a0aa9936eae275896b39983a2ee5b08f091b44e6289e4fe4` |
+| `Alibaba-NLP/new-impl` | `40ced75c3017eb27626c9d4ea981bde21a2662f4` | `modeling.py` | `374670b416fcc82f081c9cd28b5fd61c2bd91bbe18eb4798fcc48a81f9c250a0` |
+| `Alibaba-NLP/gte-multilingual-base` | `9bbca17d9273fd0d03d5725c7a4b0f6b45142062` | `config.json` | `711bdc81365fc25d30533cf05b9fdf588e5ba01f18540fbbb1307d787597a313` |
+
+Куда: стандартный hub-кэш `~/.cache/huggingface/hub` (или `HF_HOME/hub`,
+`HUGGINGFACE_HUB_CACHE`). Пример ручного скачивания (один раз, не в eval):
+
+```bash
+huggingface-cli download Alibaba-NLP/new-impl \
+  --revision 40ced75c3017eb27626c9d4ea981bde21a2662f4 \
+  --include configuration.py --include modeling.py
+huggingface-cli download Alibaba-NLP/gte-multilingual-base \
+  --revision 9bbca17d9273fd0d03d5725c7a4b0f6b45142062 --include config.json
+```
+
+Проверка (read-only, без сети):
+
+```bash
+/home/artemi/project/RAG/.venv/bin/python - <<'PY'
+from eval.harness.milco_offline_check import check_offline_remote_code
+print(check_offline_remote_code("300m"))
+PY
+```
+
+Ожидаемо: `ok=True`, три записи с `present=True`, `sha256_ok=True`. Затем
+`python -m eval milco preflight --model 300m`. Подробности и метрики —
+`docs/research/10-milco-preflight.md`, раздел «300m: offline remote-code».
