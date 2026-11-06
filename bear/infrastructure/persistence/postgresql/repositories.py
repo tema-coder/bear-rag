@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -286,6 +286,32 @@ class PostgresIngestionJobRepository(_BaseRepository):
         row.attempts = row.attempts + 1
         await self._commit()
         return row.to_domain()
+
+    async def claim(self, job_id: UUID, worker_id: str) -> IngestionJob | None:
+        """CAS-claim: ``UPDATE … WHERE status='QUEUED' RETURNING *``.
+
+        Строка блокируется на время UPDATE, поэтому два worker-а не
+        получат один job даже без ``SELECT FOR UPDATE``.
+        """
+
+        stmt = (
+            update(IngestionJobRow)
+            .where(
+                and_(
+                    IngestionJobRow.id == job_id,
+                    IngestionJobRow.status == IngestionJobStatus.QUEUED.value,
+                )
+            )
+            .values(
+                status=IngestionJobStatus.PROCESSING.value,
+                worker_id=worker_id,
+                started_at=_utcnow(),
+            )
+            .returning(IngestionJobRow)
+        )
+        row = (await self._session.execute(stmt)).scalar_one_or_none()
+        await self._commit()
+        return None if row is None else row.to_domain()
 
 
 class PostgresChunkRepository(_BaseRepository):

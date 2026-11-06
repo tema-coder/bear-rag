@@ -286,6 +286,21 @@ class InMemoryIngestionJobRepository:
         self._items[job.id] = job
         return job
 
+    async def claim(self, job_id: UUID, worker_id: str) -> IngestionJob | None:
+        """Атомарный (в рамках процесса) claim конкретного job-а."""
+
+        job = self._items.get(job_id)
+        if job is None or job.status is not IngestionJobStatus.QUEUED:
+            return None
+        claimed = replace(
+            job,
+            status=IngestionJobStatus.PROCESSING,
+            worker_id=worker_id,
+            started_at=_utcnow(),
+        )
+        self._items[claimed.id] = claimed
+        return claimed
+
 
 class InMemoryChunkRepository:
     def __init__(self) -> None:

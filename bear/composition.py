@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import hashlib
 import os
+import socket
 from dataclasses import dataclass, field
 from typing import Any, cast
 
+from bear.application.process_document import ProcessDocumentUseCase
 from bear.domain.entities import CollectionSpec, ModelDescriptor
 from bear.domain.errors import ConfigurationError
 from bear.domain.ports import (
@@ -54,7 +56,10 @@ from bear.infrastructure.embeddings.local import (
     LocalSparseEncoder,
 )
 from bear.infrastructure.messaging.memory import InMemoryStreamsPublisher
-from bear.infrastructure.messaging.redis_streams import RedisStreamsPublisher
+from bear.infrastructure.messaging.redis_streams import (
+    RedisJobStream,
+    RedisStreamsPublisher,
+)
 from bear.infrastructure.models.config import ModelRuntimeSettings
 from bear.infrastructure.models.manifest import ModelEntry, ModelManifest, load_manifest
 from bear.infrastructure.models.resolver import ModelResolver
@@ -65,8 +70,15 @@ from bear.infrastructure.persistence.memory.repositories import (
 from bear.infrastructure.storage.memory import InMemoryObjectStorage
 from bear.infrastructure.storage.minio import MinioObjectStorage
 from bear.infrastructure.vector.memory import InMemoryVectorIndex
+from bear.worker.worker import IngestionWorker
 
-__all__ = ["Services", "build_services", "collection_name"]
+__all__ = [
+    "Services",
+    "build_ingestion_worker",
+    "build_process_document_use_case",
+    "build_services",
+    "collection_name",
+]
 
 
 @dataclass
@@ -95,6 +107,7 @@ class Services:
     session_factory: Any = None
     session: Any = None
     engine: Any = None
+    ingestion_stream: Any = None
     _resources: list[Any] = field(default_factory=list, repr=False)
 
     @property
@@ -140,6 +153,10 @@ def collection_name(profile: str, config_hash_value: str) -> str:
 
     prefix = "rag_stand_" if profile == "stand" else "rag_"
     return f"{prefix}{config_hash_value[:16]}"
+
+
+def _worker_identity() -> str:
+    return f"{socket.gethostname()}-{os.getpid()}"
 
 
 def _select_manifest(settings: BearSettings) -> ModelManifest:
@@ -361,7 +378,12 @@ def _build_postgres(settings: BearSettings):
 def _build_memory_services(settings: BearSettings, manifest, resolver, spec, config_hash_value):
     repositories = build_memory_repositories()
     storage = InMemoryObjectStorage(bucket=settings.s3_bucket)
-    publisher = InMemoryStreamsPublisher(stream=settings.redis_stream)
+    publisher = InMemoryStreamsPublisher(
+        stream=settings.redis_stream,
+        group=settings.redis_consumer_group,
+        consumer=_worker_identity(),
+        dlq_stream=settings.redis_dlq_stream,
+    )
     cache = InMemoryCacheStore()
     vector = InMemoryVectorIndex(spec.name, spec)
     embedding, sparse, reranker, dense_desc, sparse_desc, resources = _build_models(
@@ -398,6 +420,7 @@ def _build_memory_services(settings: BearSettings, manifest, resolver, spec, con
         config_hash=config_hash_value,
         dense_descriptor=dense_desc,
         sparse_descriptor=sparse_desc,
+        ingestion_stream=publisher,
         _resources=resources,
     )
 
@@ -407,6 +430,13 @@ def _build_prod_services(settings: BearSettings, manifest, resolver, spec, confi
     storage = MinioObjectStorage.from_settings(settings)
     redis_client = _build_redis(settings)
     publisher = RedisStreamsPublisher(redis_client, stream=settings.redis_stream)
+    ingestion_stream = RedisJobStream(
+        redis_client,
+        stream=settings.redis_stream,
+        dlq_stream=settings.redis_dlq_stream,
+        group=settings.redis_consumer_group,
+        consumer=_worker_identity(),
+    )
     cache = RedisCacheStore(redis_client)
     vector, qdrant_client = _build_qdrant(settings, spec)
     embedding, sparse, reranker, dense_desc, sparse_desc, resources = _build_models(
@@ -448,6 +478,7 @@ def _build_prod_services(settings: BearSettings, manifest, resolver, spec, confi
         session_factory=session_factory,
         session=session,
         engine=engine,
+        ingestion_stream=ingestion_stream,
         _resources=resources,
     )
 
@@ -496,3 +527,44 @@ async def build_services(settings: BearSettings) -> Services:
 
     await _ensure_once(services.vector, spec)
     return services
+
+
+def build_process_document_use_case(services: Services) -> ProcessDocumentUseCase:
+    """Собирает use case ингестии из готового графа адаптеров."""
+
+    repositories = services.repositories
+    return ProcessDocumentUseCase(
+        repositories.document,
+        repositories.chunk,
+        repositories.job,
+        services.storage,
+        services.parser,
+        services.chunking_factory,
+        None,
+        services.embedding,
+        services.sparse,
+        services.vector,
+        services.resolver,
+        services.settings,
+        configs=repositories.retrieval_config,
+    )
+
+
+def build_ingestion_worker(services: Services) -> IngestionWorker:
+    """Собирает worker поверх графа: PG job-ы, stream и use case."""
+
+    stream: Any = services.ingestion_stream or services.publisher
+    settings = services.settings
+    return IngestionWorker(
+        processor=build_process_document_use_case(services),
+        jobs=services.repositories.job,
+        documents=services.repositories.document,
+        stream=stream,
+        worker_id=_worker_identity(),
+        group=settings.redis_consumer_group,
+        max_attempts=settings.worker_max_attempts,
+        retry_backoff_s=settings.worker_retry_backoff_s,
+        claim_idle_ms=settings.worker_claim_idle_ms,
+        read_count=settings.worker_read_count,
+        poll_timeout_ms=settings.worker_poll_timeout_ms,
+    )

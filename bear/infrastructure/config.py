@@ -93,7 +93,14 @@ class BearSettings(BaseSettings):
     redis_url: SecretStr | None = None
     redis_stream: str = "ingestion.jobs"
     redis_dlq_stream: str = "ingestion.jobs.dlq"
-    redis_consumer_group: str = "bear-workers"
+    redis_consumer_group: str = "bear-ingestion"
+
+    # --- worker ---------------------------------------------------------- #
+    worker_max_attempts: int = Field(default=3, ge=1, le=20)
+    worker_retry_backoff_s: float = Field(default=1.0, ge=0, le=60)
+    worker_claim_idle_ms: int = Field(default=30_000, ge=0, le=86_400_000)
+    worker_read_count: int = Field(default=10, ge=1, le=100)
+    worker_poll_timeout_ms: int = Field(default=1_000, ge=1, le=60_000)
 
     # --- Infinity -------------------------------------------------------- #
     infinity_url: str | None = None
