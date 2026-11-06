@@ -34,6 +34,7 @@ REQ-11, REQ-15, REQ-24, REQ-26).
     python -m eval.cli cutoff-metrics --run-id <run_id>[,<run_id>] [--top-k 20]
     python -m eval.cli rerank-metrics --run-id <run_id> [--top-k 10,5,3]
     python -m eval.cli report --run-id <run_id>
+    python -m eval.cli report --milco [--publish]
     python -m eval.cli rubq subset [--raw DIR] [--out DIR] [--seed 42] \\
         [--queries 200] [--passages 5000] [--split dev|test]
     python -m eval.cli rubq check [--dir DIR]
@@ -758,8 +759,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     report.add_argument(
         "--run-id",
-        required=True,
-        help="идентификатор прогона в eval/results/<run_id>",
+        default=None,
+        help="идентификатор прогона в eval/results/<run_id> "
+        "(обязателен без --milco)",
     )
     report.add_argument(
         "--results",
@@ -778,6 +780,12 @@ def _parser() -> argparse.ArgumentParser:
         "--publish",
         action="store_true",
         help="опубликовать полный E4-отчёт в docs/eval/<date>-<run_id>.md",
+    )
+    report.add_argument(
+        "--milco",
+        action="store_true",
+        help="сводный MILCO-отчёт E7 из артефактов T2–T5 "
+        "(публикация: docs/eval/<date>-milco.md)",
     )
 
     rubq = subparsers.add_parser(
@@ -2811,6 +2819,37 @@ def _run_report(
     return EXIT_OK
 
 
+def _run_milco_report(*, results: Path | None, publish: bool = False) -> int:
+    """Рендерит сводный MILCO-отчёт E7 из артефактов T2–T5.
+
+    Локальная копия пишется в ``eval/results/milco_report.md``; по
+    ``--publish`` — штатная публикация в ``docs/eval/<date>-milco.md``.
+    Поиск, Qdrant и сеть не используются: только готовые JSON-артефакты.
+    """
+    from eval.config import EVAL_ROOT
+    from eval.report.milco import (
+        MILCO_REPORT_NAME,
+        load_milco_inputs,
+        milco_publish_path,
+        render_milco_report,
+    )
+
+    results_dir = Path(results) if results is not None else _default_results_dir()
+    inputs = load_milco_inputs(results_dir)
+    report = render_milco_report(inputs)
+    target = results_dir / MILCO_REPORT_NAME
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(report, encoding="utf-8", newline="\n")
+    print(f"eval milco report ok: → {target}")
+
+    if publish:
+        published = milco_publish_path(inputs, repo_root=EVAL_ROOT.parent)
+        published.parent.mkdir(parents=True, exist_ok=True)
+        published.write_text(report, encoding="utf-8", newline="\n")
+        print(f"eval milco report published: {published}")
+    return EXIT_OK
+
+
 def _run_rubq_subset(
     raw: Path | None,
     out: Path | None,
@@ -3302,6 +3341,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 datasets=args.datasets,
             )
         if args.command == "report":
+            if args.milco:
+                return _run_milco_report(
+                    results=args.results,
+                    publish=args.publish,
+                )
+            if not args.run_id:
+                print(
+                    "eval report: --run-id is required without --milco",
+                    file=sys.stderr,
+                )
+                return EXIT_FAILURE
             return _run_report(
                 args.run_id,
                 results=args.results,

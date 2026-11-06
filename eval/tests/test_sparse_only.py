@@ -26,7 +26,7 @@ class _FakeSparse:
             role="sparse",
             provider="milco",
             model_name="milco_650m",
-            revision=None,
+            revision="local-test",
             dimension=16,
             device="cpu",
             dtype="float32",
@@ -116,6 +116,7 @@ def test_sparse_only_uses_direct_query_points_and_full_metrics(tmp_path: Path) -
             "chunker": "recursive",
             "run_id": "index-1",
             "sparse_model": "opensearch",
+            "sparse_revision": "local-index",
         },
         filters=filters,
         results_dir=config.paths.results,
@@ -135,6 +136,11 @@ def test_sparse_only_uses_direct_query_points_and_full_metrics(tmp_path: Path) -
     assert result.run["stage"] == "sparse_only_ablation"
     assert result.run["queries_total"] == 1
     assert result.run["sparse_model_matches_index"] is False
+    # Провенанс sparse-модели (E7-T5): модель из ENV и ревизия из индексации.
+    assert result.run["sparse_model"] == "milco_650m"
+    assert result.run["sparse_revision"] == "local-test"
+    assert result.run["sparse_device"] == "cpu"
+    assert result.run["index_sparse_revision"] == "local-index"
     metrics = result.run["metrics"]
     for name in (
         "recall@1",

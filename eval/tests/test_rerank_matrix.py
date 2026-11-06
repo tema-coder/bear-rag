@@ -45,6 +45,9 @@ INDEX_RUN: dict[str, object] = {
     "tenant_id": TENANT,
     "space_id": SPACE,
     "embedder_model": "stub",
+    "sparse_model": "stub-sparse",
+    "sparse_revision": "stub-rev",
+    "sparse_device": "cpu",
 }
 N_QUESTIONS = 20
 N_CHUNKS = 20
@@ -262,9 +265,16 @@ def test_matrix_writes_artifacts(
     assert payload["candidates"] == [20, 30, 50]
     assert payload["top_k"] == 10
     assert payload["prefetch"] == 50
+    # Провенанс sparse-модели (E7-T5): аудит T7 связывает реранк с MILCO-коллекцией.
+    assert payload["sparse_model"] == "stub-sparse"
+    assert payload["sparse_revision"] == "stub-rev"
+    assert payload["sparse_device"] == "cpu"
 
     run = read_json(result.out_dir / "run.json")
     assert "records" not in run
+    assert run["sparse_model"] == "stub-sparse"
+    assert run["sparse_revision"] == "stub-rev"
+    assert run["sparse_device"] == "cpu"
     assert run["rerank"]["questions"] == payload["questions"]
     assert run["rerank"]["candidates"] == [20, 30, 50]
     assert run["rerank"]["repeats_used"] == 3

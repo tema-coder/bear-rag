@@ -998,6 +998,8 @@ def run_retrieval(
         "effective_ef": effective_ef,
         "embedder_model": embedder_model,
         "sparse_model": sparse_model,
+        "sparse_revision": index_run.get("sparse_revision"),
+        "sparse_device": index_run.get("sparse_device"),
         "weights": weights,
         "cleanup": bool(cleanup),
         "isolation": isolation_payload,

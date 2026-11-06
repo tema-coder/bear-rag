@@ -83,6 +83,9 @@ INDEX_RUN: dict[str, object] = {
     "space_id": SPACE,
     "hnsw_ef": None,
     "effective_ef": 100,
+    "sparse_model": "milco_300m",
+    "sparse_revision": "local-f2dcb75387b6",
+    "sparse_device": "cpu",
 }
 
 
@@ -565,6 +568,10 @@ def test_run_json_fixes_contract_fields(
     assert "total_p50_ms" in run["latency"]["hybrid"]
     assert "total_p95_ms" in run["latency"]["hybrid"]
     assert set(run["metrics"]["retrieval"]) == set(MODES)
+    # Провенанс sparse-модели (E7-T5): аудит T7 связывает retrieval с MILCO-коллекцией.
+    assert run["sparse_model"] == "milco_300m"
+    assert run["sparse_revision"] == "local-f2dcb75387b6"
+    assert run["sparse_device"] == "cpu"
 
 
 def test_load_corpus_index_from_artifacts(tmp_path: Path) -> None:

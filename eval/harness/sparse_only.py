@@ -422,7 +422,9 @@ def run_sparse_only(
         "chunker": str(index_run.get("chunker") or ""),
         "index_run_id": index_run.get("run_id"),
         "sparse_model": info.model_name if info is not None else None,
+        "sparse_revision": info.revision if info is not None else None,
         "index_sparse_model": index_run.get("sparse_model"),
+        "index_sparse_revision": index_run.get("sparse_revision"),
         "sparse_model_matches_index": (
             info is not None
             and str(info.model_name) == str(index_run.get("sparse_model"))

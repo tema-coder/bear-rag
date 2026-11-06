@@ -759,6 +759,9 @@ def run_rerank_matrix(
         "chunker": str(index_run.get("chunker") or ""),
         "index_run_id": index_run.get("run_id"),
         "embedder_model": index_run.get("embedder_model"),
+        "sparse_model": index_run.get("sparse_model"),
+        "sparse_revision": index_run.get("sparse_revision"),
+        "sparse_device": index_run.get("sparse_device"),
         "scope": {
             "session_id": filters.session_id,
             "tenant_id": filters.tenant_id,
