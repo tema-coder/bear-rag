@@ -18,6 +18,7 @@ __all__ = [
     "DISPLAY_EMPTY",
     "chunk_rows",
     "comparison_rows",
+    "distribution_rows",
     "error_text",
     "format_config_hash",
     "format_duration_ms",
@@ -32,7 +33,9 @@ __all__ = [
     "render_preview",
     "runs_rows",
     "search_results_rows",
+    "table_chunk_rows",
     "timings_rows",
+    "tree_lines",
 ]
 
 DISPLAY_EMPTY = "—"
@@ -154,6 +157,77 @@ def chunk_rows(
             }
         )
     return tuple(rows)
+
+
+def _is_table_separator(line: str) -> bool:
+    cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+    return bool(cells) and all(cell and set(cell) <= {"-", ":"} for cell in cells)
+
+
+def table_chunk_rows(
+    chunks: Iterable[Any],
+    *,
+    preview: int = 80,
+) -> tuple[dict[str, Any], ...]:
+    """Табличные чанки (REQ-S5): raw Markdown vs natural-language."""
+
+    rows: list[dict[str, Any]] = []
+    for chunk in chunks:
+        block_type = _enum_value(_field(chunk, "block_type", ""))
+        if str(block_type) != "table":
+            continue
+        text = str(_field(chunk, "text", "") or "")
+        embedding = str(_field(chunk, "text_for_embedding", "") or "")
+        breadcrumb = str(_field(chunk, "breadcrumb", "") or "")
+        table_lines = [line for line in text.splitlines() if line.strip().startswith("|")]
+        separator_lines = [line for line in table_lines if _is_table_separator(line)]
+        rows.append(
+            {
+                "sequence": _field(chunk, "sequence", 0),
+                "table_lines": len(table_lines),
+                "data_rows": max(0, len(table_lines) - len(separator_lines) - 1),
+                "breadcrumb": breadcrumb,
+                "embedding_has_breadcrumb": bool(breadcrumb and breadcrumb in embedding),
+                "text_preview": preview_text(text, preview),
+                "text_for_embedding_preview": preview_text(embedding, preview),
+            }
+        )
+    return tuple(rows)
+
+
+def distribution_rows(distribution: Mapping[str, int]) -> tuple[dict[str, Any], ...]:
+    """Распределение чанков по ``block_type`` с долями."""
+
+    total = sum(int(value) for value in distribution.values())
+    rows: list[dict[str, Any]] = []
+    for name in sorted(distribution):
+        count = int(distribution[name])
+        rows.append(
+            {
+                "block_type": name,
+                "chunks": count,
+                "share": f"{(count / total):.1%}" if total else "—",
+            }
+        )
+    return tuple(rows)
+
+
+def tree_lines(node: Any, *, limit: int = 500) -> tuple[str, ...]:
+    """Плоское представление дерева документа (indent по глубине)."""
+
+    lines: list[str] = []
+
+    def walk(current: Any, depth: int) -> None:
+        if current is None or len(lines) >= limit:
+            return
+        node_type = str(_field(current, "type", ""))
+        text = preview_text(_field(current, "text", ""), 80)
+        lines.append(f"{'  ' * depth}{node_type}: {text}")
+        for child in _field(current, "children", ()) or ():
+            walk(child, depth + 1)
+
+    walk(node, 0)
+    return tuple(lines)
 
 
 def model_rows(options: Mapping[Any, Sequence[Any]]) -> tuple[dict[str, Any], ...]:

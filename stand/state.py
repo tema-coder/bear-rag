@@ -42,6 +42,7 @@ __all__ = [
     "create_state",
     "load_session_state",
     "mark_indexed",
+    "mark_not_indexed",
     "mark_stale",
     "state_from_record",
     "state_to_record",
@@ -425,6 +426,12 @@ def mark_indexed(state: StandState, stats: IndexStats) -> StandState:
 
 def mark_stale(state: StandState) -> StandState:
     return replace(state, index_stats=None, stale=True, updated_at=_utcnow())
+
+
+def mark_not_indexed(state: StandState) -> StandState:
+    """Индекс удалён вручную: статистики нет, но конфигурация не менялась."""
+
+    return replace(state, index_stats=None, stale=False, updated_at=_utcnow())
 
 
 def append_history(
