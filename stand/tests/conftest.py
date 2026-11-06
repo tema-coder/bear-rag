@@ -12,6 +12,15 @@ from bear.infrastructure.models.manifest import ModelEntry, ModelManifest
 from stand.state import StandConfig
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    """Регистрирует offline smoke-маркер стенда (веса/сеть не нужны)."""
+
+    config.addinivalue_line(
+        "markers",
+        "stand_smoke: offline stand smoke on stub models and InMemoryVectorIndex",
+    )
+
+
 def _entry(model_id: str, role: str, provider: str, **overrides) -> ModelEntry:
     data = {
         "id": model_id,

@@ -16,21 +16,27 @@ from uuid import UUID
 
 __all__ = [
     "DISPLAY_EMPTY",
+    "branch_rows",
     "chunk_rows",
     "comparison_rows",
     "distribution_rows",
     "error_text",
+    "final_child_rows",
     "format_config_hash",
     "format_duration_ms",
     "format_ms",
     "format_number",
     "format_score",
+    "fused_rows",
+    "history_rows",
     "model_rows",
+    "parent_cards",
     "preview_text",
     "render_card",
     "render_dataframe",
     "render_error",
     "render_preview",
+    "rerank_candidate_rows",
     "runs_rows",
     "search_results_rows",
     "table_chunk_rows",
@@ -309,6 +315,184 @@ def search_results_rows(results: Iterable[Any], limit: int = 10) -> tuple[dict[s
                 "matched_children": len(_field(result, "matched_children", ()) or ()),
                 "text_preview": preview_text(_field(result, "text", ""), 160),
                 "truncated": "да" if _field(result, "truncated", False) else "нет",
+                "parent_missing": "да" if _field(result, "parent_missing", False) else "нет",
+            }
+        )
+    return tuple(rows)
+
+
+def _limited(hits: Iterable[Any], limit: int | None) -> tuple[Any, ...]:
+    materialized = tuple(hits)
+    if limit is None:
+        return materialized
+    return materialized[: max(0, int(limit))]
+
+
+def branch_rows(
+    hits: Iterable[Any],
+    *,
+    limit: int | None = None,
+) -> tuple[dict[str, Any], ...]:
+    """Ветка dense/sparse (REQ-S12): ранг с 1 и сырой скор."""
+
+    rows: list[dict[str, Any]] = []
+    for hit in _limited(hits, limit):
+        rows.append(
+            {
+                "rank": _field(hit, "rank", 0),
+                "chunk_id": _field(hit, "chunk_id", ""),
+                "score": format_score(_field(hit, "score")),
+            }
+        )
+    return tuple(rows)
+
+
+def fused_rows(
+    hits: Iterable[Any],
+    *,
+    limit: int | None = None,
+) -> tuple[dict[str, Any], ...]:
+    """RRF-фузия (REQ-S11): rank, chunk_id, rrf_score и ранги/скоры веток."""
+
+    rows: list[dict[str, Any]] = []
+    for position, hit in enumerate(_limited(hits, limit), start=1):
+        rows.append(
+            {
+                "rank": position,
+                "chunk_id": _field(hit, "chunk_id", ""),
+                "rrf_score": format_score(_field(hit, "rrf_score")),
+                "dense_rank": _field(hit, "dense_rank") or DISPLAY_EMPTY,
+                "dense_score": format_score(_field(hit, "dense_score")),
+                "sparse_rank": _field(hit, "sparse_rank") or DISPLAY_EMPTY,
+                "sparse_score": format_score(_field(hit, "sparse_score")),
+            }
+        )
+    return tuple(rows)
+
+
+def rerank_candidate_rows(
+    hits: Iterable[Any],
+    *,
+    limit: int | None = None,
+) -> tuple[dict[str, Any], ...]:
+    """Кандидаты реранка N (REQ-S10): fused_rank, скоры и delta."""
+
+    rows: list[dict[str, Any]] = []
+    for hit in _limited(hits, limit):
+        fused_rank = _field(hit, "fused_rank", 0)
+        rerank_rank = _field(hit, "rerank_rank", 0)
+        delta = _field(hit, "delta")
+        if delta is None:
+            delta = int(fused_rank) - int(rerank_rank)
+        rows.append(
+            {
+                "fused_rank": fused_rank,
+                "chunk_id": _field(hit, "chunk_id", ""),
+                "rrf_score": format_score(_field(hit, "rrf_score")),
+                "rerank_score": format_score(_field(hit, "rerank_score")),
+                "delta": delta,
+                "parent_id": _field(hit, "parent_id") or DISPLAY_EMPTY,
+            }
+        )
+    return tuple(rows)
+
+
+def final_child_rows(
+    hits: Iterable[Any],
+    *,
+    limit: int | None = None,
+) -> tuple[dict[str, Any], ...]:
+    """Топ-``top_k`` детей после реранка (REQ-S9)."""
+
+    rows: list[dict[str, Any]] = []
+    for hit in _limited(hits, limit):
+        rows.append(
+            {
+                "rerank_rank": _field(hit, "rerank_rank", 0),
+                "chunk_id": _field(hit, "chunk_id", ""),
+                "rerank_score": format_score(_field(hit, "rerank_score")),
+                "rrf_score": format_score(_field(hit, "rrf_score")),
+                "dense_score": format_score(_field(hit, "dense_score")),
+                "sparse_score": format_score(_field(hit, "sparse_score")),
+                "parent_id": _field(hit, "parent_id") or DISPLAY_EMPTY,
+                "parent_kind": _enum_value(_field(hit, "parent_kind", "")),
+                "text_preview": preview_text(_field(hit, "text_preview", ""), 140),
+            }
+        )
+    return tuple(rows)
+
+
+def parent_cards(results: Iterable[Any]) -> tuple[dict[str, Any], ...]:
+    """Карточки итоговых родителей (REQ-S8) с полным текстом и флагами."""
+
+    cards: list[dict[str, Any]] = []
+    for position, result in enumerate(results, start=1):
+        parent_id = _field(result, "parent_id") or _field(result, "chunk_id") or DISPLAY_EMPTY
+        parent_kind = _enum_value(_field(result, "parent_kind", ""))
+        breadcrumb = _field(result, "breadcrumb") or DISPLAY_EMPTY
+        matched = tuple(_field(result, "matched_children", ()) or ())
+        truncated = bool(_field(result, "truncated", False))
+        parent_missing = bool(_field(result, "parent_missing", False))
+        text = str(_field(result, "text", "") or "")
+        title = (
+            f"{position}. score={format_score(_field(result, 'score'))} · "
+            f"{parent_kind} · `{parent_id}` · детей: {len(matched)}"
+        )
+        children = ", ".join(
+            f"`{_field(child, 'chunk_id', '')}`"
+            f" ({format_score(_field(child, 'rerank_score'))})"
+            for child in matched
+        )
+        body = "\n".join(
+            [
+                (
+                    f"**score:** {format_score(_field(result, 'score'))} · "
+                    f"**rrf_score:** {format_score(_field(result, 'rrf_score'))}"
+                ),
+                f"**parent_id:** `{parent_id}` · **parent_kind:** `{parent_kind}`",
+                f"**breadcrumb:** {breadcrumb}",
+                f"**matched_children:** {len(matched)}"
+                + (f" — {children}" if children else ""),
+                "**truncated:** " + ("да" if truncated else "нет")
+                + " · **parent_missing:** " + ("да" if parent_missing else "нет"),
+                "",
+                text or DISPLAY_EMPTY,
+            ]
+        )
+        cards.append(
+            {
+                "position": position,
+                "title": title,
+                "body": body,
+                "text": text,
+                "parent_id": parent_id,
+                "parent_kind": parent_kind,
+                "breadcrumb": breadcrumb,
+                "matched_children": len(matched),
+                "truncated": truncated,
+                "parent_missing": parent_missing,
+            }
+        )
+    return tuple(cards)
+
+
+def history_rows(records: Iterable[Any]) -> tuple[dict[str, Any], ...]:
+    """История запросов сессии (REQ-S7)."""
+
+    rows: list[dict[str, Any]] = []
+    for number, record in enumerate(records, start=1):
+        timings = _field(record, "timings", {}) or {}
+        rows.append(
+            {
+                "n": number,
+                "query": _field(record, "query", ""),
+                "top_k": _field(record, "top_k", 0),
+                "prefetch": _field(record, "prefetch", 0),
+                "rerank_candidates": _field(record, "rerank_candidates", 0),
+                "use_rerank": "да" if _field(record, "use_rerank", False) else "нет",
+                "results": _field(record, "result_count", 0),
+                "total_ms": format_ms(timings.get("total_ms")),
+                "created_at": _field(record, "created_at", ""),
             }
         )
     return tuple(rows)

@@ -4,8 +4,8 @@
 
     streamlit run stand/app.py
 
-Страницы Upload/Chunking/Index — файловые (``stand/pages/*.py``); Home,
-Chat и Runs объявлены функциями. Состояние живёт в ``st.session_state`` и
+Страницы Upload/Chunking/Index/Chat — файловые (``stand/pages/*.py``); Home
+и Runs объявлены функциями. Состояние живёт в ``st.session_state`` и
 ``stand/runs/``; PG/MinIO/Redis не используются.
 """
 
@@ -41,8 +41,6 @@ from stand.state import (
     state_from_record,
     store_session_state,
 )
-
-PAGE_PLACEHOLDER = "Этот шаг будет реализован в следующей итерации стенда."
 
 
 def _load_searches(run_id: str) -> list[dict[str, Any]]:
@@ -119,17 +117,6 @@ def home_page() -> None:
                 st.success(f"Qdrant: {status}")
             else:
                 st.error(f"Qdrant: {status}")
-
-
-@guard
-def chat_page() -> None:
-    state = bootstrap_state()
-    st.title("Chat")
-    st.info(PAGE_PLACEHOLDER)
-    st.caption(
-        f"История запросов: {len(state.history)}. "
-        "Retrieval-only чат и диагностика — S4-T3."
-    )
 
 
 @guard
@@ -280,7 +267,12 @@ def main() -> None:
                 icon="🗂️",
                 url_path="index",
             ),
-            st.Page(chat_page, title="Chat", icon="💬", url_path="chat"),
+            st.Page(
+                "pages/4_Chat.py",
+                title="Chat",
+                icon="💬",
+                url_path="chat",
+            ),
             st.Page(runs_page, title="Runs", icon="📁", url_path="runs"),
         ],
         position="sidebar",
