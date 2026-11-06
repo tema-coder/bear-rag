@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import inspect
+import subprocess
 import sys
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -98,14 +100,31 @@ def test_search_defaults_include_diagnostics_and_stand_profile(manifest, config)
 
 
 def test_services_module_does_not_pull_postgres_minio_redis():
-    import stand.services  # noqa: F401
+    """Границы пакета проверяются в свежем интерпретаторе.
 
-    forbidden = {
-        name
-        for name in sys.modules
-        if name.split(".")[0] in {"sqlalchemy", "psycopg", "asyncpg", "minio", "redis"}
-    }
-    assert not forbidden
+    Глобальный ``sys.modules`` pytest-процесса непригоден: соседние тесты
+    наборов ``bear``/``rag_parser`` уже импортируют ``redis`` и т.п., поэтому
+    проверка зависела бы от порядка прогона. Запускаем отдельный процесс и
+    смотрим только его модули.
+    """
+
+    root = Path(__file__).resolve().parents[2]
+    script = (
+        "import sys, stand.services; "
+        "bad = sorted(m for m in sys.modules if m.split('.')[0] in "
+        "{'sqlalchemy', 'psycopg', 'asyncpg', 'minio', 'redis'}); "
+        "print('forbidden=' + ','.join(bad)); "
+        "sys.exit(1 if bad else 0)"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
 def test_build_services_rejects_unavailable_model(manifest, config):

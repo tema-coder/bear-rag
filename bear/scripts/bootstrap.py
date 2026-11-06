@@ -4,11 +4,17 @@
 Идентификаторы детерминированы (UUIDv5 от имён), поэтому повторный запуск
 не создаёт дублей. В stdout печатаются ``space_id``, ``config_hash`` и
 ``collection``; секреты не печатаются.
+
+Безопасность: в профиле ``prod`` роль по умолчанию — ``SPACE_ADMIN``;
+создание ``SYSTEM_ADMIN`` требует явного согласия — ``allow_system_admin=True``
+(CLI: ``--allow-prod-system-admin``) или ``BEAR_BOOTSTRAP_ALLOW_SYSTEM_ADMIN=1``.
+Dev/stand сохраняют прежнее поведение (роль по умолчанию ``SYSTEM_ADMIN``).
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from dataclasses import dataclass
 from uuid import UUID, uuid5
@@ -22,12 +28,14 @@ from bear.domain.entities import (
     User,
 )
 from bear.domain.enums import Role
-from bear.domain.errors import BearError, ConflictError
+from bear.domain.errors import BearError, ConfigurationError, ConflictError
 from bear.infrastructure.config import BearSettings
 
 __all__ = ["BootstrapResult", "bootstrap", "main"]
 
 _NAMESPACE = uuid5(UUID("6f9619ff-8b86-d011-b42d-00c04fc964ff"), "bear-bootstrap")
+_PROD_SYSTEM_ADMIN_FLAG = "BEAR_BOOTSTRAP_ALLOW_SYSTEM_ADMIN"
+_CLI_SYSTEM_ADMIN_FLAG = "--allow-prod-system-admin"
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,15 +55,32 @@ async def bootstrap(
     user_subject: str | None = None,
     user_email: str | None = None,
     user_display_name: str | None = None,
-    role: Role | str = Role.SYSTEM_ADMIN,
+    role: Role | str | None = None,
+    allow_system_admin: bool | None = None,
 ) -> BootstrapResult:
     """Создаёт/обновляет dev-граф; повторный вызов идемпотентен."""
 
     settings = services.settings
+    profile = str(settings.profile).strip().lower()
+    if allow_system_admin is None:
+        allow_system_admin = _env_flag(_PROD_SYSTEM_ADMIN_FLAG)
+    if role is None:
+        role_value = Role.SPACE_ADMIN if profile == "prod" else Role.SYSTEM_ADMIN
+    else:
+        role_value = role if isinstance(role, Role) else Role(str(role))
+    if (
+        profile == "prod"
+        and role_value is Role.SYSTEM_ADMIN
+        and not allow_system_admin
+    ):
+        raise ConfigurationError(
+            "bootstrap: SYSTEM_ADMIN is forbidden in prod without explicit "
+            f"allow flag ({_PROD_SYSTEM_ADMIN_FLAG}=1 or "
+            f"{_CLI_SYSTEM_ADMIN_FLAG})"
+        )
     tenant_id = uuid5(_NAMESPACE, f"tenant:{tenant_name or settings.bootstrap_tenant_name}")
     user_id = uuid5(_NAMESPACE, f"user:{user_subject or settings.bootstrap_user_subject}")
     space_id = uuid5(_NAMESPACE, f"space:{space_name or settings.bootstrap_space_name}")
-    role_value = role if isinstance(role, Role) else Role(str(role))
 
     repositories = services.repositories
 
@@ -151,11 +176,11 @@ async def _create_or_get(create, value, get):
         return existing
 
 
-async def _amain() -> int:
+async def _amain(*, allow_system_admin: bool | None = None) -> int:
     settings = BearSettings()
     services = await build_services(settings)
     try:
-        result = await bootstrap(services)
+        result = await bootstrap(services, allow_system_admin=allow_system_admin)
     finally:
         await services.aclose()
     print(f"space_id={result.space_id}")
@@ -164,9 +189,16 @@ async def _amain() -> int:
     return 0
 
 
-def main() -> int:
+def _env_flag(name: str) -> bool:
+    value = os.environ.get(name, "").strip().lower()
+    return value in {"1", "true", "yes", "on"}
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    allow_system_admin = True if _CLI_SYSTEM_ADMIN_FLAG in args else None
     try:
-        return asyncio.run(_amain())
+        return asyncio.run(_amain(allow_system_admin=allow_system_admin))
     except BearError as exc:
         print(f"error: {exc.code}: {exc}", file=sys.stderr)
         return 2

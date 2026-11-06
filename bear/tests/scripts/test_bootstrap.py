@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from bear.composition import build_services
 from bear.domain.enums import Role
 from bear.infrastructure.config import BearSettings
@@ -66,3 +68,94 @@ def test_bootstrap_cli_prints_ids(capsys, monkeypatch) -> None:
     assert "config_hash=" in out
     assert "collection=" in out
     assert "secret" not in out.lower()
+
+
+def _prod_services():
+    """Prod-настройки без сборки PG/Redis/MinIO (только bootstrap-контракт)."""
+
+    from types import SimpleNamespace
+    from typing import cast
+
+    from bear.composition import Services
+    from bear.infrastructure.persistence.memory.repositories import (
+        build_memory_repositories,
+    )
+
+    settings = BearSettings(
+        profile="prod",
+        acl_mode="enforce",
+        auth_mode="oidc",
+        embedding_mode="local",
+        sparse_mode="local",
+        rerank_mode="none",
+        database_url="postgresql://bear:secret@localhost/bear",
+        qdrant_url="http://127.0.0.1:6333",
+        s3_endpoint="127.0.0.1:9000",
+        s3_access_key="bear",
+        s3_secret_key="secret",
+        redis_url="redis://localhost:6379/0",
+    )
+    stub = SimpleNamespace(
+        settings=settings,
+        repositories=build_memory_repositories(),
+        config_hash="a" * 64,
+        collection_name="rag_" + "a" * 16,
+    )
+    return cast(Services, stub)
+
+
+def test_prod_bootstrap_default_role_is_not_system_admin() -> None:
+    async def scenario() -> None:
+        services = _prod_services()
+        result = await bootstrap(services)
+        repositories = services.repositories
+        user = await repositories.user.get(result.user_id)
+        assert user is not None
+        assert user.metadata["role"] == Role.SPACE_ADMIN.value
+        membership = await repositories.membership.get(result.space_id, result.user_id)
+        assert membership is not None
+        assert membership.role is Role.SPACE_ADMIN
+
+    asyncio.run(scenario())
+
+
+def test_prod_bootstrap_refuses_system_admin_without_flag() -> None:
+    from bear.domain.errors import ConfigurationError
+
+    async def scenario() -> None:
+        services = _prod_services()
+        with pytest.raises(ConfigurationError, match="SYSTEM_ADMIN"):
+            await bootstrap(services, role=Role.SYSTEM_ADMIN)
+        assert services.repositories.user._items == {}
+
+    asyncio.run(scenario())
+
+
+def test_prod_bootstrap_allows_system_admin_with_explicit_flag() -> None:
+    async def scenario() -> None:
+        services = _prod_services()
+        result = await bootstrap(
+            services, role=Role.SYSTEM_ADMIN, allow_system_admin=True
+        )
+        membership = await services.repositories.membership.get(
+            result.space_id, result.user_id
+        )
+        assert membership is not None
+        assert membership.role is Role.SYSTEM_ADMIN
+
+    asyncio.run(scenario())
+
+
+def test_prod_bootstrap_allows_system_admin_with_env_flag(monkeypatch) -> None:
+    monkeypatch.setenv("BEAR_BOOTSTRAP_ALLOW_SYSTEM_ADMIN", "1")
+
+    async def scenario() -> None:
+        services = _prod_services()
+        result = await bootstrap(services, role=Role.SYSTEM_ADMIN)
+        membership = await services.repositories.membership.get(
+            result.space_id, result.user_id
+        )
+        assert membership is not None
+        assert membership.role is Role.SYSTEM_ADMIN
+
+    asyncio.run(scenario())

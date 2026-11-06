@@ -41,6 +41,9 @@ docs/GLOSSARY.md
 docs/spec-template.md
 docs/security-reports/
 
+# --- Рабочие артефакты стенда: текст документов и query ---
+stand/runs/
+
 # --- Eval-харнесс: производные данные и результаты (B-E3) ---
 # В git остаются: manifest.json, labels_profile.json, код и тесты.
 eval/datasets/local/extracted/

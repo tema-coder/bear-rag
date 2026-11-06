@@ -1,9 +1,13 @@
 """DeleteDocumentService: soft delete + векторы + объекты (REQ-B6/B17).
 
 Порядок: authorize → загрузить документ → удалить векторы в ACL-скоупе →
-удалить объекты S3 → удалить чанки → soft-delete документа. Повторный
-DELETE идемпотентен: скрытый документ не находится и возвращает
-``deleted=False``.
+удалить объекты S3 → удалить чанки → soft-delete документа.
+
+``authorize`` выполняется первым. Чтение документа идёт после него и служит
+двум целям: полезная нагрузка (tenant/space/version) при разрешённом удалении
+и идемпотентная классификация отсутствующего документа (``deleted=False``),
+поэтому повторный DELETE отвечает так же, как первый. Если документ существует,
+но authorize отказал — ``PermissionDeniedError``; данные наружу не отдаются.
 """
 
 from __future__ import annotations
@@ -58,12 +62,13 @@ class DeleteDocumentService:
         self._objects = objects
 
     async def execute(self, user: User, document_id: UUID) -> DeleteResult:
+        # REQ-B6: authorize раньше любых чтений/изменений хранилищ.
+        allowed = await self._authorization.can_delete_document(user, document_id)
         document = await self._documents.get(document_id)
         if document is None:
             # Повторный DELETE: документ уже soft-deleted/не существует.
             return DeleteResult(document_id=document_id, deleted=False)
-
-        if not await self._authorization.can_delete_document(user, document_id):
+        if not allowed:
             raise PermissionDeniedError("document delete is forbidden")
 
         scope = _scope(document)

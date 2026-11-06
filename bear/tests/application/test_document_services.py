@@ -270,3 +270,65 @@ def test_get_original_denied_and_missing() -> None:
             await service.execute(make_user(), document_without_key.id)
 
     asyncio.run(scenario())
+
+
+def test_delete_document_authorizes_before_reading() -> None:
+    """REQ-B6: порядок «authorize → read/mark/delete» (M-1)."""
+
+    async def scenario() -> None:
+        class RecordingDocuments(FakeDocuments):
+            def __init__(self, calls: list[str]) -> None:
+                super().__init__()
+                self._calls = calls
+
+            async def get(self, document_id):
+                self._calls.append("read")
+                return await super().get(document_id)
+
+        class RecordingAuthorization(FakeAuthorization):
+            def __init__(self, calls: list[str]) -> None:
+                super().__init__()
+                self._calls = calls
+
+            async def can_delete_document(self, user, document_id):
+                self._calls.append("authorize")
+                return await super().can_delete_document(user, document_id)
+
+        document = make_document(space=make_space())
+        calls: list[str] = []
+        documents = RecordingDocuments(calls)
+        documents.items[document.id] = document
+        auth = RecordingAuthorization(calls)
+        index = FakeVectorIndex()
+        service = DeleteDocumentService(
+            documents, FakeChunks(), index, FakeStorage(), auth
+        )
+
+        result = await service.execute(make_user(), document.id)
+
+        assert result.deleted is True
+        assert calls[0] == "authorize"
+        assert calls.count("authorize") == 1
+        assert calls.count("read") == 1
+
+        # Отказ ACL на существующем документе — authorize всё равно первый,
+        # деструктивных операций и повторных чтений нет.
+        document2 = make_document(space=make_space())
+        documents.items[document2.id] = document2
+        calls.clear()
+        auth.delete = False
+        delete_calls_before = len(index.delete_calls)
+        with pytest.raises(PermissionDeniedError):
+            await service.execute(make_user(), document2.id)
+        assert calls[0] == "authorize"
+        assert len(index.delete_calls) == delete_calls_before
+
+        # Отсутствующий документ идемпотентен: deleted=False, без удалений.
+        calls.clear()
+        auth.delete = True
+        missing = await service.execute(make_user(), uuid4())
+        assert missing.deleted is False
+        assert calls[0] == "authorize"
+        assert len(index.delete_calls) == delete_calls_before
+
+    asyncio.run(scenario())

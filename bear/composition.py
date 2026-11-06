@@ -493,6 +493,17 @@ async def build_services(settings: BearSettings) -> Services:
         )
     if settings.acl_mode == "allow_all" and settings.profile == "prod":
         raise ConfigurationError("AllowAllAuthorization is only allowed in stand/dev")
+    if (
+        settings.profile == "prod"
+        and settings.auth_mode != "oidc"
+        and not settings.allow_dev_auth
+    ):
+        # Дублирует валидатор BearSettings: страхует от подмены настроек
+        # (object.__setattr__) и не даёт prod тихо использовать X-User-Id.
+        raise ConfigurationError(
+            "prod requires auth_mode=oidc; set BEAR_ALLOW_DEV_AUTH=1 "
+            "explicitly for test prod stands"
+        )
 
     manifest = _select_manifest(settings)
     dense = _entry(manifest, settings.dense_model_id, _role("dense"))

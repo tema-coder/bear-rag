@@ -170,6 +170,7 @@ def test_prod_selects_infrastructure_adapters(monkeypatch) -> None:
         profile="prod",
         acl_mode="enforce",
         auth_mode="dev",
+        allow_dev_auth=True,
         embedding_mode="local",
         sparse_mode="local",
         rerank_mode="none",
@@ -191,5 +192,72 @@ def test_prod_selects_infrastructure_adapters(monkeypatch) -> None:
             assert services.collection_name.startswith("rag_")
         finally:
             await services.aclose()
+
+    asyncio.run(scenario())
+
+
+def _prod(**overrides) -> BearSettings:
+    values = {
+        "profile": "prod",
+        "acl_mode": "enforce",
+        "auth_mode": "oidc",
+        "embedding_mode": "local",
+        "sparse_mode": "local",
+        "rerank_mode": "none",
+        "database_url": "postgresql://bear:secret@localhost/bear",
+        "qdrant_url": "http://127.0.0.1:6333",
+        "s3_endpoint": "127.0.0.1:9000",
+        "s3_access_key": "bear",
+        "s3_secret_key": "secret",
+        "redis_url": "redis://localhost:6379/0",
+    }
+    values.update(overrides)
+    return BearSettings.model_validate(values)
+
+
+def test_prod_rejects_dev_auth_without_explicit_flag() -> None:
+    """M-3: prod не должен молча включать вход по X-User-Id."""
+
+    with pytest.raises(ConfigurationError, match="auth_mode=oidc"):
+        _prod(auth_mode="dev")
+
+
+def test_prod_allows_dev_auth_with_explicit_setting() -> None:
+    settings = _prod(auth_mode="dev", allow_dev_auth=True)
+    assert settings.auth_mode == "dev"
+    assert settings.allow_dev_auth is True
+
+
+def test_prod_allows_dev_auth_with_env_flag(monkeypatch) -> None:
+    monkeypatch.setenv("BEAR_ALLOW_DEV_AUTH", "1")
+    monkeypatch.setenv("BEAR_DATABASE_URL", "postgresql://bear:secret@localhost/bear")
+    monkeypatch.setenv("BEAR_QDRANT_URL", "http://127.0.0.1:6333")
+    monkeypatch.setenv("BEAR_S3_ENDPOINT", "127.0.0.1:9000")
+    monkeypatch.setenv("BEAR_S3_ACCESS_KEY", "bear")
+    monkeypatch.setenv("BEAR_S3_SECRET_KEY", "secret")
+    monkeypatch.setenv("BEAR_REDIS_URL", "redis://localhost:6379/0")
+    settings = BearSettings(
+        profile="prod",
+        acl_mode="enforce",
+        auth_mode="dev",
+        embedding_mode="local",
+        sparse_mode="local",
+        rerank_mode="none",
+    )
+    assert settings.allow_dev_auth is True
+
+
+def test_allow_dev_auth_is_off_by_default() -> None:
+    assert BearSettings.model_fields["allow_dev_auth"].default is False
+    assert _prod().auth_mode == "oidc"
+
+
+def test_composition_prod_rejects_dev_auth_even_if_validation_bypassed() -> None:
+    settings = _prod(auth_mode="dev", allow_dev_auth=True)
+    object.__setattr__(settings, "allow_dev_auth", False)
+
+    async def scenario() -> None:
+        with pytest.raises(ConfigurationError, match="auth_mode=oidc"):
+            await build_services(settings)
 
     asyncio.run(scenario())

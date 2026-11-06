@@ -67,6 +67,8 @@ class BearSettings(BaseSettings):
     # --- профиль и режимы (без fallback) -------------------------------- #
     profile: str = "stand"
     auth_mode: str = "dev"
+    # Явное разрешение dev-аутентификации вне dev/stand (тестовые prod-стенды).
+    allow_dev_auth: bool = False
     acl_mode: str = "allow_all"
     embedding_mode: str = "local"
     sparse_mode: str = "local"
@@ -229,6 +231,11 @@ class BearSettings(BaseSettings):
         if self.acl_mode == "allow_all":
             raise ConfigurationError(
                 "acl_mode=allow_all is forbidden in prod; use acl_mode=enforce"
+            )
+        if self.auth_mode != "oidc" and not self.allow_dev_auth:
+            raise ConfigurationError(
+                "prod requires auth_mode=oidc; set BEAR_ALLOW_DEV_AUTH=1 "
+                "explicitly for test prod stands"
             )
         return self
 
