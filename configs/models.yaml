@@ -1,0 +1,129 @@
+# Единственный источник моделей (REQ-M1, Приложение E ТЗ).
+# Автоскан HF-кэша/каталогов запрещён: отсутствующая здесь модель недоступна
+# даже если её веса лежат локально.
+#
+# sha256 = weights_fingerprint по E.1: sha256 от отсортированных строк
+# "<relative_path>\0<file_sha256>\n" всех файлов каталога модели (без скрытых
+# и без *.py). remote_code_sha256 — тот же формат по *.py.
+schema_version: 1
+models:
+  - id: qwen3-embedding-0.6b
+    role: dense
+    provider: hf_transformers
+    source: hf
+    model_name: Qwen/Qwen3-Embedding-0.6B
+    revision: 97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3
+    dimension: 1024
+    pooling: last_token
+    normalize: true
+    dtype: float16
+    max_tokens: 8192
+    license: Apache-2.0
+    sha256: "7f275077031effd8fedc8abcab9a5ee34867546efe34bc20df9fdb0a46465adb"
+    query_instruction: "Given a web search query, retrieve relevant passages that answer the query"
+    trust_remote_code: false
+    enabled: true
+    notes: "HF snapshot sha256; на CPU адаптер использует fp32."
+
+  - id: minilm-l6-v2
+    role: dense
+    provider: hf_transformers
+    source: hf
+    model_name: sentence-transformers/all-MiniLM-L6-v2
+    revision: 1110a243fdf4706b3f48f1d95db1a4f5529b4d41
+    dimension: 384
+    pooling: mean
+    normalize: true
+    dtype: float32
+    max_tokens: 256
+    license: Apache-2.0
+    sha256: "8c4ccf957588dbe5df32048c58a29a8e81fd46e3fa8d940e8d7777b348b0c979"
+    trust_remote_code: false
+    enabled: true
+
+  - id: opensearch-neural-sparse-multilingual-v1
+    role: sparse
+    provider: neural_sparse
+    source: hf
+    model_name: opensearch-project/opensearch-neural-sparse-encoding-multilingual-v1
+    revision: 1e0f096c2b51c234f1d20725c793e1b5b6d556db
+    dimension: null
+    dtype: float32
+    max_tokens: 512
+    license: Apache-2.0
+    sha256: "79b1afbd7fcd8855e9c2264aaa5963e99678de62bc667bb780f891604dcd2cd1"
+    idf: true
+    trust_remote_code: false
+    enabled: true
+
+  - id: milco-300m
+    role: sparse
+    provider: milco
+    source: local_path
+    path: milco_300m
+    dtype: float32
+    max_tokens: 512
+    license: "unknown (MILCO snapshot has no LICENSE; evaluation-only)"
+    sha256: "69a0480185262283bf4257fcc8cb88f5426df17e116f1a01f0abc98c3ba11c69"
+    trust_remote_code: true
+    remote_code_sha256: "0f1faf8323a5706babd92f93208c72bd377ef7a8498a474ba6f7578ae30ca05b"
+    enabled: true
+    notes: "Веса не распространяются; категория лицензии не указана в снапшоте (security-E7-T7 S-02)."
+
+  - id: milco-650m
+    role: sparse
+    provider: milco
+    source: local_path
+    path: milco_650m
+    dtype: float32
+    max_tokens: 512
+    license: "unknown (MILCO snapshot has no LICENSE; evaluation-only)"
+    sha256: "84c3873f87ff9e7535868bb8a080d8b757de982a972a97f2d9f315cc8376e14f"
+    trust_remote_code: true
+    remote_code_sha256: "5301a890ade4a5951366b84f9a8218e3c6cb3e262c0aea7d8bb7162202d632fb"
+    enabled: true
+    notes: "Веса не распространяются; категория лицензии не указана в снапшоте (security-E7-T7 S-02)."
+
+  - id: lexical
+    role: sparse
+    provider: lexical
+    source: local_path
+    path: null
+    dtype: float32
+    max_tokens: 512
+    license: "internal"
+    sha256: "internal"
+    trust_remote_code: false
+    enabled: true
+    notes: "Полностью офлайн: нормализованные word-токены + crc32-индексы; не learned sparse."
+
+  - id: qwen3-reranker-0.6b
+    role: rerank
+    provider: qwen3_reranker
+    source: hf
+    model_name: Qwen/Qwen3-Reranker-0.6B
+    revision: e61197ed45024b0ed8a2d74b80b4d909f1255473
+    dimension: null
+    dtype: float16
+    max_tokens: 2048
+    license: Apache-2.0
+    sha256: "69fcfe547f5211d011ce706c435caa94c34c730f4ee1615074410c44a5c5153a"
+    trust_remote_code: false
+    enabled: true
+    notes: "На CPU адаптер использует fp32."
+
+  - id: stub
+    role: dense
+    provider: stub
+    source: local_path
+    path: null
+    dimension: 64
+    pooling: mean
+    normalize: true
+    dtype: float32
+    max_tokens: 512
+    license: "internal"
+    sha256: "internal"
+    trust_remote_code: false
+    enabled: true
+    notes: "Детерминированный offline-провайдер для тестов и stand_smoke."
