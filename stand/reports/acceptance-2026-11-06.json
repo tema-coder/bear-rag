@@ -1,0 +1,570 @@
+{
+  "report_date": "2026-11-06",
+  "generated_at": "2026-11-06T15:41:46.211695+00:00",
+  "config": {
+    "dense_model_id": "stub",
+    "sparse_model_id": "lexical",
+    "rerank_model_id": null,
+    "chunk_size": 200,
+    "overlap": 50,
+    "threshold": null,
+    "sparse_top_terms": 256
+  },
+  "config_hash": "d93a233f64b1d3d1d348a79716fd88496fb164c7caa84cdf77f29717be16f4b8",
+  "collection": "rag_stand_d93a233f64b1d3d1",
+  "run_id": "6038edfc-5e3a-50ff-89e8-67526832008b",
+  "chunking": "recursive",
+  "flags": {
+    "all_formats": true,
+    "skip_images": false,
+    "no_index": false,
+    "stub_models": true
+  },
+  "summary": {
+    "ok": 13,
+    "degraded": 4,
+    "skipped": 0
+  },
+  "formats": [
+    {
+      "extension": ".docx",
+      "status": "ok",
+      "reason": null,
+      "owner": "dedoc",
+      "fixture": "2023.docx",
+      "chunks": 142,
+      "points": 142,
+      "parse_ms": 2180.707,
+      "chunk_ms": 827.433,
+      "index_ms": 13.738,
+      "search_ms": 1.716,
+      "search_p95_ms": 2.438,
+      "block_types": {
+        "table": 16,
+        "text": 126
+      },
+      "queries": [
+        {
+          "query": "годовой",
+          "results": 4,
+          "total_ms": 2.438
+        },
+        {
+          "query": "отчет",
+          "results": 4,
+          "total_ms": 1.716
+        },
+        {
+          "query": "акционерного",
+          "results": 4,
+          "total_ms": 1.64
+        }
+      ],
+      "errors": []
+    },
+    {
+      "extension": ".doc",
+      "status": "ok",
+      "reason": null,
+      "owner": "libreoffice",
+      "fixture": "gost_report.doc",
+      "chunks": 227,
+      "points": 227,
+      "parse_ms": 864.665,
+      "chunk_ms": 338.133,
+      "index_ms": 22.809,
+      "search_ms": 2.561,
+      "search_p95_ms": 2.682,
+      "block_types": {
+        "table": 45,
+        "text": 182
+      },
+      "queries": [
+        {
+          "query": "техническому",
+          "results": 4,
+          "total_ms": 2.682
+        },
+        {
+          "query": "регулированию",
+          "results": 4,
+          "total_ms": 2.561
+        },
+        {
+          "query": "метрологии",
+          "results": 5,
+          "total_ms": 2.46
+        }
+      ],
+      "errors": []
+    },
+    {
+      "extension": ".odt",
+      "status": "ok",
+      "reason": null,
+      "owner": "libreoffice",
+      "fixture": "gost_report.odt",
+      "chunks": 227,
+      "points": 227,
+      "parse_ms": 1147.455,
+      "chunk_ms": 379.505,
+      "index_ms": 23.973,
+      "search_ms": 2.486,
+      "search_p95_ms": 2.878,
+      "block_types": {
+        "table": 45,
+        "text": 182
+      },
+      "queries": [
+        {
+          "query": "техническому",
+          "results": 5,
+          "total_ms": 2.878
+        },
+        {
+          "query": "регулированию",
+          "results": 4,
+          "total_ms": 2.486
+        },
+        {
+          "query": "метрологии",
+          "results": 4,
+          "total_ms": 2.396
+        }
+      ],
+      "errors": []
+    },
+    {
+      "extension": ".rtf",
+      "status": "ok",
+      "reason": null,
+      "owner": "libreoffice",
+      "fixture": "gost_report.rtf",
+      "chunks": 227,
+      "points": 227,
+      "parse_ms": 1134.143,
+      "chunk_ms": 344.49,
+      "index_ms": 23.152,
+      "search_ms": 2.326,
+      "search_p95_ms": 2.353,
+      "block_types": {
+        "table": 45,
+        "text": 182
+      },
+      "queries": [
+        {
+          "query": "техническому",
+          "results": 5,
+          "total_ms": 2.353
+        },
+        {
+          "query": "регулированию",
+          "results": 3,
+          "total_ms": 2.326
+        },
+        {
+          "query": "метрологии",
+          "results": 4,
+          "total_ms": 2.28
+        }
+      ],
+      "errors": []
+    },
+    {
+      "extension": ".xlsx",
+      "status": "ok",
+      "reason": null,
+      "owner": "dedoc",
+      "fixture": "Реестр_1000_запросов.xlsx",
+      "chunks": 1000,
+      "points": 1000,
+      "parse_ms": 760.715,
+      "chunk_ms": 614.591,
+      "index_ms": 180.017,
+      "search_ms": 12.051,
+      "search_p95_ms": 12.398,
+      "block_types": {
+        "table": 1000
+      },
+      "queries": [
+        {
+          "query": "регистрационный",
+          "results": 5,
+          "total_ms": 12.398
+        },
+        {
+          "query": "номер",
+          "results": 5,
+          "total_ms": 12.051
+        },
+        {
+          "query": "дата",
+          "results": 5,
+          "total_ms": 11.689
+        }
+      ],
+      "errors": []
+    },
+    {
+      "extension": ".xls",
+      "status": "ok",
+      "reason": null,
+      "owner": "libreoffice",
+      "fixture": "fixture.xls",
+      "chunks": 1000,
+      "points": 1000,
+      "parse_ms": 798.2,
+      "chunk_ms": 543.466,
+      "index_ms": 176.252,
+      "search_ms": 12.511,
+      "search_p95_ms": 13.551,
+      "block_types": {
+        "table": 1000
+      },
+      "queries": [
+        {
+          "query": "регистрационный",
+          "results": 5,
+          "total_ms": 12.511
+        },
+        {
+          "query": "номер",
+          "results": 5,
+          "total_ms": 11.424
+        },
+        {
+          "query": "дата",
+          "results": 5,
+          "total_ms": 13.551
+        }
+      ],
+      "errors": []
+    },
+    {
+      "extension": ".csv",
+      "status": "ok",
+      "reason": null,
+      "owner": "dedoc",
+      "fixture": "fixture.csv",
+      "chunks": 2,
+      "points": 2,
+      "parse_ms": 3.495,
+      "chunk_ms": 304.676,
+      "index_ms": 0.716,
+      "search_ms": 0.282,
+      "search_p95_ms": 0.322,
+      "block_types": {
+        "table": 2
+      },
+      "queries": [
+        {
+          "query": "query",
+          "results": 2,
+          "total_ms": 0.322
+        },
+        {
+          "query": "answer",
+          "results": 2,
+          "total_ms": 0.282
+        },
+        {
+          "query": "поиск",
+          "results": 2,
+          "total_ms": 0.264
+        }
+      ],
+      "errors": []
+    },
+    {
+      "extension": ".tsv",
+      "status": "ok",
+      "reason": null,
+      "owner": "dedoc",
+      "fixture": "fixture.tsv",
+      "chunks": 2,
+      "points": 2,
+      "parse_ms": 3.175,
+      "chunk_ms": 298.713,
+      "index_ms": 0.691,
+      "search_ms": 0.291,
+      "search_p95_ms": 0.33,
+      "block_types": {
+        "table": 2
+      },
+      "queries": [
+        {
+          "query": "query",
+          "results": 2,
+          "total_ms": 0.33
+        },
+        {
+          "query": "answer",
+          "results": 2,
+          "total_ms": 0.291
+        },
+        {
+          "query": "поиск",
+          "results": 2,
+          "total_ms": 0.264
+        }
+      ],
+      "errors": []
+    },
+    {
+      "extension": ".pdf",
+      "status": "degraded",
+      "reason": "Docling недоступен/упал: ошибка разбора документа: Docling processing failed for <path>: Docling is not installed. Install with: pip install docling",
+      "owner": "docling",
+      "fixture": "Chunk_Twice.pdf",
+      "chunks": 0,
+      "points": 0,
+      "parse_ms": 10.712,
+      "chunk_ms": null,
+      "index_ms": null,
+      "search_ms": null,
+      "search_p95_ms": null,
+      "block_types": {},
+      "queries": [],
+      "errors": [
+        "parse: ошибка разбора документа: Docling processing failed for <path>: Docling is not installed. Install with: pip install docling"
+      ]
+    },
+    {
+      "extension": ".png",
+      "status": "degraded",
+      "reason": "Docling недоступен/упал: ошибка разбора документа: Docling processing failed for <path>: img2pdf is not installed. Install with: pip install img2pdf",
+      "owner": "docling",
+      "fixture": "fixture.png",
+      "chunks": 0,
+      "points": 0,
+      "parse_ms": 0.37,
+      "chunk_ms": null,
+      "index_ms": null,
+      "search_ms": null,
+      "search_p95_ms": null,
+      "block_types": {},
+      "queries": [],
+      "errors": [
+        "parse: ошибка разбора документа: Docling processing failed for <path>: img2pdf is not installed. Install with: pip install img2pdf"
+      ]
+    },
+    {
+      "extension": ".jpg",
+      "status": "degraded",
+      "reason": "Docling недоступен/упал: ошибка разбора документа: Docling processing failed for <path>: img2pdf is not installed. Install with: pip install img2pdf",
+      "owner": "docling",
+      "fixture": "fixture.jpg",
+      "chunks": 0,
+      "points": 0,
+      "parse_ms": 0.342,
+      "chunk_ms": null,
+      "index_ms": null,
+      "search_ms": null,
+      "search_p95_ms": null,
+      "block_types": {},
+      "queries": [],
+      "errors": [
+        "parse: ошибка разбора документа: Docling processing failed for <path>: img2pdf is not installed. Install with: pip install img2pdf"
+      ]
+    },
+    {
+      "extension": ".jpeg",
+      "status": "degraded",
+      "reason": "Docling недоступен/упал: ошибка разбора документа: Docling processing failed for <path>: img2pdf is not installed. Install with: pip install img2pdf",
+      "owner": "docling",
+      "fixture": "fixture.jpeg",
+      "chunks": 0,
+      "points": 0,
+      "parse_ms": 0.327,
+      "chunk_ms": null,
+      "index_ms": null,
+      "search_ms": null,
+      "search_p95_ms": null,
+      "block_types": {},
+      "queries": [],
+      "errors": [
+        "parse: ошибка разбора документа: Docling processing failed for <path>: img2pdf is not installed. Install with: pip install img2pdf"
+      ]
+    },
+    {
+      "extension": ".html",
+      "status": "ok",
+      "reason": null,
+      "owner": "dedoc",
+      "fixture": "gost_report.html",
+      "chunks": 227,
+      "points": 227,
+      "parse_ms": 47.922,
+      "chunk_ms": 340.076,
+      "index_ms": 22.873,
+      "search_ms": 3.144,
+      "search_p95_ms": 4.171,
+      "block_types": {
+        "table": 45,
+        "text": 182
+      },
+      "queries": [
+        {
+          "query": "техническому",
+          "results": 5,
+          "total_ms": 3.144
+        },
+        {
+          "query": "регулированию",
+          "results": 3,
+          "total_ms": 4.171
+        },
+        {
+          "query": "метрологии",
+          "results": 5,
+          "total_ms": 2.416
+        }
+      ],
+      "errors": []
+    },
+    {
+      "extension": ".htm",
+      "status": "ok",
+      "reason": null,
+      "owner": "dedoc",
+      "fixture": "fixture.htm",
+      "chunks": 3,
+      "points": 3,
+      "parse_ms": 3.11,
+      "chunk_ms": 304.399,
+      "index_ms": 0.691,
+      "search_ms": 0.344,
+      "search_p95_ms": 0.368,
+      "block_types": {
+        "table": 1,
+        "text": 2
+      },
+      "queries": [
+        {
+          "query": "матрица",
+          "results": 1,
+          "total_ms": 0.368
+        },
+        {
+          "query": "форматов",
+          "results": 1,
+          "total_ms": 0.344
+        },
+        {
+          "query": "тестовый",
+          "results": 1,
+          "total_ms": 0.329
+        }
+      ],
+      "errors": []
+    },
+    {
+      "extension": ".txt",
+      "status": "ok",
+      "reason": null,
+      "owner": "dedoc",
+      "fixture": "gost_report.txt",
+      "chunks": 227,
+      "points": 227,
+      "parse_ms": 29.561,
+      "chunk_ms": 339.569,
+      "index_ms": 23.705,
+      "search_ms": 2.339,
+      "search_p95_ms": 2.546,
+      "block_types": {
+        "table": 45,
+        "text": 182
+      },
+      "queries": [
+        {
+          "query": "техническому",
+          "results": 3,
+          "total_ms": 2.546
+        },
+        {
+          "query": "регулированию",
+          "results": 4,
+          "total_ms": 2.339
+        },
+        {
+          "query": "метрологии",
+          "results": 5,
+          "total_ms": 2.33
+        }
+      ],
+      "errors": []
+    },
+    {
+      "extension": ".xml",
+      "status": "ok",
+      "reason": null,
+      "owner": "dedoc",
+      "fixture": "gost_report.xml",
+      "chunks": 221,
+      "points": 221,
+      "parse_ms": 30.748,
+      "chunk_ms": 317.98,
+      "index_ms": 23.638,
+      "search_ms": 2.271,
+      "search_p95_ms": 2.51,
+      "block_types": {
+        "table": 45,
+        "text": 176
+      },
+      "queries": [
+        {
+          "query": "гост",
+          "results": 5,
+          "total_ms": 2.51
+        },
+        {
+          "query": "99999",
+          "results": 4,
+          "total_ms": 2.271
+        },
+        {
+          "query": "2026",
+          "results": 5,
+          "total_ms": 2.262
+        }
+      ],
+      "errors": []
+    },
+    {
+      "extension": ".md",
+      "status": "ok",
+      "reason": null,
+      "owner": "dedoc",
+      "fixture": "gost_report.md",
+      "chunks": 225,
+      "points": 225,
+      "parse_ms": 92.582,
+      "chunk_ms": 347.774,
+      "index_ms": 23.086,
+      "search_ms": 2.428,
+      "search_p95_ms": 2.725,
+      "block_types": {
+        "table": 45,
+        "text": 180
+      },
+      "queries": [
+        {
+          "query": "гост",
+          "results": 5,
+          "total_ms": 2.333
+        },
+        {
+          "query": "99999",
+          "results": 5,
+          "total_ms": 2.725
+        },
+        {
+          "query": "2026",
+          "results": 4,
+          "total_ms": 2.428
+        }
+      ],
+      "errors": []
+    }
+  ]
+}
