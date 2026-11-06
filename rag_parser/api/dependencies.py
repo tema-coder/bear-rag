@@ -3,7 +3,7 @@ import threading
 import uuid
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from rag_parser.api.schemas import ChunkingType
 from rag_parser.chunkers.base import BaseChunker
@@ -16,6 +16,9 @@ from rag_parser.core.interfaces import (
     UnsupportedFormatError,
 )
 from rag_parser.parsers.dedoc_parser import SUPPORTED_EXTENSIONS, DedocParser
+
+if TYPE_CHECKING:  # pragma: no cover - только для аннотаций
+    from rag_parser.core.ports import EmbeddingProvider
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +76,7 @@ def get_chunker(
     overlap: Optional[int] = None,
     source: str = "document",
     threshold: Optional[float] = None,
+    provider: Optional["EmbeddingProvider"] = None,
 ) -> Optional[BaseChunker]:
     if chunking_type == ChunkingType.NONE:
         return None
@@ -87,6 +91,7 @@ def get_chunker(
         overlap=overlap,
         source=source,
         threshold=threshold,
+        embedding_provider=provider,
     )
 
 

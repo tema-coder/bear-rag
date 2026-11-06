@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from rag_parser.core.config import Settings, settings as default_settings
@@ -86,6 +87,14 @@ _REFERENCE_TOKEN_IDS = {"no": 2152, "yes": 9693}
 # Один forward на 8 пар: 50 пар × 2048 токенов — основной источник пика
 # памяти на CPU (research-01 §5.2). Конфиг не меняем (границы I2-T3).
 _INFERENCE_BATCH_SIZE = 8
+
+
+def _is_local_model_dir(model_name: str) -> bool:
+    """``True``, если ``RERANKER_MODEL_NAME`` — существующий каталог (A-6)."""
+    try:
+        return Path(model_name).expanduser().is_dir()
+    except OSError:  # pragma: no cover - защита от битого пути
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -319,16 +328,21 @@ class Qwen3Reranker(Reranker):
         self._dtype: Optional[str] = None
         self._no_id: Optional[int] = None
         self._yes_id: Optional[int] = None
+        # A-6: локальный каталог с весами — никакой HF-сети и пина revision.
+        self._local_model_path = _is_local_model_dir(self.model_name)
         # M-01: ENV-revision виден в info() ещё до загрузки весов.
         # I2-T7b: при HF_REQUIRE_PINNED_REVISION=1 пустой ENV — отказ старта
         # здесь, до любого обращения к HF Hub (единая точка проверки).
-        self._env_revision: Optional[str] = resolve_hf_revision(
-            self._settings,
-            self._settings.RERANKER_REVISION,
-            "RERANKER_REVISION",
-            role=_ROLE,
-            model_name=self.model_name,
-        )
+        if self._local_model_path:
+            self._env_revision = None
+        else:
+            self._env_revision = resolve_hf_revision(
+                self._settings,
+                self._settings.RERANKER_REVISION,
+                "RERANKER_REVISION",
+                role=_ROLE,
+                model_name=self.model_name,
+            )
         self._revision: Optional[str] = self._env_revision
 
     @property
@@ -415,23 +429,41 @@ class Qwen3Reranker(Reranker):
             # M-01 / bandit B615: revision обязателен (None = ветка по умолчанию).
             # Значение проверено в конструкторе (I2-T7b); здесь только warning.
             revision = self._env_revision
-            if revision is None:
-                warn_mutable_ref("RERANKER_REVISION", model_name=model_name)
-
+            # M-01 / bandit B615: revision обязателен (None = ветка по умолчанию).
+            # Значение проверено в конструкторе (I2-T7b); здесь только warning.
             try:
-                tokenizer = AutoTokenizer.from_pretrained(
-                    model_name,
-                    padding_side="left",
-                    token=token,
-                    revision=revision,
-                )
-                model = AutoModelForCausalLM.from_pretrained(
-                    model_name,
-                    dtype=torch_dtype,
-                    attn_implementation="sdpa",
-                    token=token,
-                    revision=revision,
-                )
+                if self._local_model_path:
+                    # A-6: локальный каталог — сеть не нужна, revision не
+                    # передаётся (веса уже зафиксированы на диске).
+                    tokenizer = AutoTokenizer.from_pretrained(  # nosec B615
+                        model_name,
+                        padding_side="left",
+                        token=token,
+                        local_files_only=True,
+                    )
+                    model = AutoModelForCausalLM.from_pretrained(  # nosec B615
+                        model_name,
+                        dtype=torch_dtype,
+                        attn_implementation="sdpa",
+                        token=token,
+                        local_files_only=True,
+                    )
+                else:
+                    if revision is None:
+                        warn_mutable_ref("RERANKER_REVISION", model_name=model_name)
+                    tokenizer = AutoTokenizer.from_pretrained(
+                        model_name,
+                        padding_side="left",
+                        token=token,
+                        revision=revision,
+                    )
+                    model = AutoModelForCausalLM.from_pretrained(
+                        model_name,
+                        dtype=torch_dtype,
+                        attn_implementation="sdpa",
+                        token=token,
+                        revision=revision,
+                    )
                 model = model.eval().to(device)
             except Exception as exc:
                 raise ModelUnavailableError(

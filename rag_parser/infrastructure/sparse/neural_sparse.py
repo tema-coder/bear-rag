@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from rag_parser.core.config import Settings, settings as default_settings
@@ -55,6 +56,14 @@ _SPARSE_DTYPE = "float32"
 PROVIDER_NEURAL_SPARSE = "neural_sparse"
 PROVIDER_SPLADE = "splade"
 SUPPORTED_PROVIDERS = (PROVIDER_NEURAL_SPARSE, PROVIDER_SPLADE)
+
+
+def _is_local_model_dir(model_name: str) -> bool:
+    """``True``, если ``SPARSE_MODEL_NAME`` — существующий каталог (A-5)."""
+    try:
+        return Path(model_name).expanduser().is_dir()
+    except OSError:  # pragma: no cover - защита от битого пути
+        return False
 
 
 def _import_torch(source: str) -> Any:
@@ -112,16 +121,21 @@ class NeuralSparseEncoder(SparseEncoder):
         self._tokenizer: Any = None
         self._model: Any = None
         self._idf: Optional[Dict[str, float]] = None
+        # A-5: локальный каталог с весами — никакой HF-сети и пина revision.
+        self._local_model_path = _is_local_model_dir(self.model_name)
         # M-01: ENV-revision виден в info() ещё до загрузки весов.
         # I2-T7b: при HF_REQUIRE_PINNED_REVISION=1 пустой ENV — отказ старта
         # здесь, до любого обращения к HF Hub (единая точка проверки).
-        self._env_revision: Optional[str] = resolve_hf_revision(
-            self._settings,
-            self._settings.SPARSE_REVISION,
-            "SPARSE_REVISION",
-            role=_SPARSE_ROLE,
-            model_name=self.model_name,
-        )
+        if self._local_model_path:
+            self._env_revision = None
+        else:
+            self._env_revision = resolve_hf_revision(
+                self._settings,
+                self._settings.SPARSE_REVISION,
+                "SPARSE_REVISION",
+                role=_SPARSE_ROLE,
+                model_name=self.model_name,
+            )
         self._revision: Optional[str] = self._env_revision
 
     # ------------------------------------------------------------------ #
@@ -246,14 +260,22 @@ class NeuralSparseEncoder(SparseEncoder):
             # I2-T7b: значение проверено в конструкторе; warning — один раз
             # на первую загрузку (токенайзер грузится и для query-пути по idf).
             revision = self._env_revision
-            if revision is None:
-                warn_mutable_ref("SPARSE_REVISION", model_name=model_name)
             try:
-                tokenizer = tokenizer_cls.from_pretrained(
-                    model_name,
-                    token=token,
-                    revision=revision,
-                )
+                if self._local_model_path:
+                    # A-5: локальный каталог — без сети и без revision.
+                    tokenizer = tokenizer_cls.from_pretrained(  # nosec B615
+                        model_name,
+                        token=token,
+                        local_files_only=True,
+                    )
+                else:
+                    if revision is None:
+                        warn_mutable_ref("SPARSE_REVISION", model_name=model_name)
+                    tokenizer = tokenizer_cls.from_pretrained(
+                        model_name,
+                        token=token,
+                        revision=revision,
+                    )
             except Exception as exc:
                 raise ModelUnavailableError(
                     f"failed to load sparse tokenizer {model_name}: {exc}",
@@ -277,7 +299,12 @@ class NeuralSparseEncoder(SparseEncoder):
             revision = self._env_revision
             try:
                 model = self._from_pretrained(
-                    masked_lm_cls, model_name, torch, token, revision
+                    masked_lm_cls,
+                    model_name,
+                    torch,
+                    token,
+                    revision,
+                    local_files_only=self._local_model_path,
                 )
                 model = model.eval().to(_SPARSE_DEVICE)
             except Exception as exc:
@@ -308,12 +335,29 @@ class NeuralSparseEncoder(SparseEncoder):
         torch: Any,
         token: Optional[str],
         revision: Optional[str] = None,
+        local_files_only: bool = False,
     ) -> Any:
         """``dtype=`` (transformers 5.x) с откатом на ``torch_dtype=`` (4.x).
 
         ``revision`` передаётся в обе ветки: иначе fallback тихо грузил бы
-        мутабельную ветку по умолчанию (M-01 / bandit B615).
+        мутабельную ветку по умолчанию (M-01 / bandit B615). Для локального
+        каталога (A-5) revision не передаётся, включён ``local_files_only``.
         """
+        if local_files_only:
+            try:
+                return masked_lm_cls.from_pretrained(  # nosec B615
+                    model_name,
+                    dtype=torch.float32,
+                    token=token,
+                    local_files_only=True,
+                )
+            except TypeError:
+                return masked_lm_cls.from_pretrained(  # nosec B615
+                    model_name,
+                    torch_dtype=torch.float32,
+                    token=token,
+                    local_files_only=True,
+                )
         try:
             return masked_lm_cls.from_pretrained(
                 model_name,
@@ -338,22 +382,29 @@ class NeuralSparseEncoder(SparseEncoder):
             if self._idf is not None:
                 return self._idf
             model_name = self.model_name
-            try:
-                from huggingface_hub import hf_hub_download
-            except ImportError as exc:  # pragma: no cover - зависит от окружения
-                raise ModelUnavailableError(
-                    f"huggingface_hub is required for idf.json of {model_name}",
-                    role=_SPARSE_ROLE,
-                    model_name=model_name,
-                ) from exc
             token = self._settings.HF_TOKEN.get_secret_value() or None
             # M-01: idf.json пинится тем же revision, что и веса (проверен в
             # конструкторе; warning уже отдан при загрузке токенайзера).
             revision = self._env_revision
+            if self._local_model_path:
+                # A-5: idf.json лежит рядом с весами — сеть не нужна.
+                path = str(Path(model_name).expanduser() / "idf.json")
+                source_label = path
+            else:
+                try:
+                    from huggingface_hub import hf_hub_download
+                except ImportError as exc:  # pragma: no cover - зависит от окружения
+                    raise ModelUnavailableError(
+                        f"huggingface_hub is required for idf.json of {model_name}",
+                        role=_SPARSE_ROLE,
+                        model_name=model_name,
+                    ) from exc
+                source_label = f"{model_name}@idf.json"
             try:
-                path = hf_hub_download(
-                    model_name, "idf.json", token=token, revision=revision
-                )
+                if not self._local_model_path:
+                    path = hf_hub_download(
+                        model_name, "idf.json", token=token, revision=revision
+                    )
                 with open(path, encoding="utf-8") as handle:
                     raw = json.load(handle)
             except Exception as exc:
@@ -365,9 +416,8 @@ class NeuralSparseEncoder(SparseEncoder):
             idf = {str(token_text): float(weight) for token_text, weight in raw.items()}
             self._idf = idf
             logger.info(
-                "idf.json loaded for %s@%s (%d tokens)",
-                model_name,
-                revision or "default",
+                "idf.json loaded for %s (%d tokens)",
+                source_label,
                 len(idf),
             )
             return idf

@@ -1,6 +1,6 @@
 import itertools
 import re
-from typing import Dict, List, Literal, Optional
+from typing import TYPE_CHECKING, Dict, List, Literal, Optional
 
 from rag_parser.chunkers.base import BaseChunker, Chunk
 from rag_parser.chunkers.breadcrumb import breadcrumb_for_path, enrich_text
@@ -10,6 +10,9 @@ from rag_parser.chunkers.table import (
     table_to_natural_language,
 )
 from rag_parser.core.interfaces import DocumentNode
+
+if TYPE_CHECKING:  # pragma: no cover - только для аннотаций
+    from rag_parser.core.ports import EmbeddingProvider
 
 BLOCK_SPLIT_RE = re.compile(r"\n\n+")
 HEADER_LINE_RE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
@@ -66,6 +69,7 @@ class HybridRagChunker(BaseChunker):
         overlap: Optional[int] = None,
         source: str = "document",
         threshold: Optional[float] = None,
+        embedding_provider: Optional["EmbeddingProvider"] = None,
     ) -> None:
         from rag_parser.chunkers.sentence import SentenceChunkerRAG
         from rag_parser.chunkers.token import TokenChunkerRAG
@@ -96,6 +100,9 @@ class HybridRagChunker(BaseChunker):
                 overlap=overlap,
                 source=source,
                 threshold=threshold,
+                # A-2: инъецированный провайдер; None — прежний путь через
+                # кэш фабрики (поведение по умолчанию не меняется).
+                provider=embedding_provider,
             )
         from rag_parser.chunkers.table import TableChunkerRAG
 

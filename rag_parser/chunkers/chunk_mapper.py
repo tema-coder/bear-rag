@@ -64,6 +64,10 @@ def map_internal_to_architectural_chunk(
         - ``block_type``: ``"table"``/``"text"`` (новая конвенция BEAR;
           отличается от внутреннего ``chunk_type``, но выводится из него);
         - ``parent_id``: для Parent-Child retrieval (см. docs);
+        - ``parent_kind``: ``"section"``, если у внутреннего чанка был
+          непустой ``parent_id`` (заголовок), иначе ``"document"``.
+          ``parent_id`` при этом не меняется: у «бессемейных» чанков он
+          остаётся ``f"doc_{document_id}"``;
         - ``breadcrumb``: путь заголовков до чанка;
         - ``chunk_order``: порядок чанка внутри родителя;
         - ``mime_type``: ``None`` (заполняется позже в ingestion pipeline);
@@ -75,7 +79,11 @@ def map_internal_to_architectural_chunk(
     """
     text = internal_chunk.text
     text_for_embedding = internal_chunk.text_for_embedding
-    parent_id = getattr(internal_chunk, "parent_id", None) or f"doc_{document_id}"
+    raw_parent_id = getattr(internal_chunk, "parent_id", None)
+    parent_id = raw_parent_id or f"doc_{document_id}"
+    # parent_kind выводится из исходного parent_id: fallback doc_<id> —
+    # это документ, а не раздел. Само поле parent_id не меняем (A-1).
+    parent_kind = "section" if raw_parent_id else "document"
     block_type = "table" if is_table(internal_chunk) else "text"
 
     return ArchitecturalChunk(
@@ -89,6 +97,7 @@ def map_internal_to_architectural_chunk(
         metadata={
             "block_type": block_type,
             "parent_id": parent_id,  # Ключевое поле для Parent-Child retrieval
+            "parent_kind": parent_kind,  # "section" | "document" (A-1)
             "breadcrumb": getattr(internal_chunk, "breadcrumb", None),
             "chunk_order": internal_chunk.chunk_order,
             "mime_type": None,  # Заполнится позже в ingestion pipeline

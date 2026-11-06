@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from pathlib import Path
 from typing import Any, List, Optional, Sequence
 
 from rag_parser.core.config import Settings, settings as default_settings
@@ -37,6 +38,18 @@ __all__ = ["Qwen3EmbeddingProvider"]
 
 _DENSE_ROLE = "dense"
 _DENSE_PROVIDER = "qwen3"
+
+
+def _is_local_model_dir(model_name: str) -> bool:
+    """``True``, если ``EMBEDDING_MODEL_NAME`` — существующий каталог.
+
+    Локальные веса (скачанные/смонтированные в стенд) грузятся без сети:
+    ``local_files_only=True`` и без ``revision`` (A-4).
+    """
+    try:
+        return Path(model_name).expanduser().is_dir()
+    except OSError:  # pragma: no cover - защита от битого пути
+        return False
 
 
 def _resolve_device(settings: Settings, torch_module: Any) -> str:
@@ -91,17 +104,22 @@ class Qwen3EmbeddingProvider(EmbeddingProvider):
         self._device: Optional[str] = None
         self._dtype: Optional[str] = None
         self._dimension: Optional[int] = None
+        # A-4: локальный каталог с весами не требует HF-сети и пина revision.
+        self._local_model_path = _is_local_model_dir(self.model_name)
         # M-01: ENV-revision виден в info() ещё до загрузки весов; после
         # загрузки без ENV подставляется фактический commit hash из config.
         # I2-T7b: при HF_REQUIRE_PINNED_REVISION=1 пустой ENV — отказ старта
         # здесь, до любого обращения к HF Hub (единая точка проверки).
-        self._env_revision: Optional[str] = resolve_hf_revision(
-            self._settings,
-            self._settings.EMBEDDING_REVISION,
-            "EMBEDDING_REVISION",
-            role=_DENSE_ROLE,
-            model_name=self.model_name,
-        )
+        if self._local_model_path:
+            self._env_revision = None
+        else:
+            self._env_revision = resolve_hf_revision(
+                self._settings,
+                self._settings.EMBEDDING_REVISION,
+                "EMBEDDING_REVISION",
+                role=_DENSE_ROLE,
+                model_name=self.model_name,
+            )
         self._revision: Optional[str] = self._env_revision
         # Явно несовместимая пара device/dtype ловится на старте, до загрузки
         # весов: иначе ошибка всплыла бы только на первом запросе.
@@ -196,27 +214,43 @@ class Qwen3EmbeddingProvider(EmbeddingProvider):
             dtype_name = _resolve_dtype(self._settings, device)
             torch_dtype = getattr(torch, dtype_name)
             token = self._settings.HF_TOKEN.get_secret_value() or None
+            revision = self._env_revision
             # M-01 / bandit B615: revision обязателен (None = ветка по умолчанию).
             # Значение проверено в конструкторе (I2-T7b); здесь только warning
             # на загрузку — один на экземпляр, не на батч.
-            revision = self._env_revision
-            if revision is None:
-                warn_mutable_ref("EMBEDDING_REVISION", model_name=model_name)
-
             try:
-                tokenizer = AutoTokenizer.from_pretrained(
-                    model_name,
-                    padding_side="left",
-                    token=token,
-                    revision=revision,
-                )
-                model = AutoModel.from_pretrained(
-                    model_name,
-                    dtype=torch_dtype,
-                    attn_implementation="sdpa",
-                    token=token,
-                    revision=revision,
-                )
+                if self._local_model_path:
+                    # A-4: локальный каталог — сеть не нужна, revision не
+                    # передаётся (веса уже зафиксированы на диске).
+                    tokenizer = AutoTokenizer.from_pretrained(  # nosec B615
+                        model_name,
+                        padding_side="left",
+                        token=token,
+                        local_files_only=True,
+                    )
+                    model = AutoModel.from_pretrained(  # nosec B615
+                        model_name,
+                        dtype=torch_dtype,
+                        attn_implementation="sdpa",
+                        token=token,
+                        local_files_only=True,
+                    )
+                else:
+                    if revision is None:
+                        warn_mutable_ref("EMBEDDING_REVISION", model_name=model_name)
+                    tokenizer = AutoTokenizer.from_pretrained(
+                        model_name,
+                        padding_side="left",
+                        token=token,
+                        revision=revision,
+                    )
+                    model = AutoModel.from_pretrained(
+                        model_name,
+                        dtype=torch_dtype,
+                        attn_implementation="sdpa",
+                        token=token,
+                        revision=revision,
+                    )
                 model = model.eval().to(device)
             except Exception as exc:
                 # OSError/HTTPError/ValueError → единый доменный тип (AC-6).
