@@ -14,6 +14,7 @@ from bear.application.process_document import (
     NoopAttachmentExtractor,
     ProcessDocumentUseCase,
 )
+from bear.application.search import SearchService
 from bear.application.upload_document import UploadDocumentService
 
 __all__ = [
@@ -24,5 +25,6 @@ __all__ = [
     "NoopAttachmentExtractor",
     "OriginalDocument",
     "ProcessDocumentUseCase",
+    "SearchService",
     "UploadDocumentService",
 ]
