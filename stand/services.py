@@ -21,6 +21,7 @@ from bear.application.search import SearchService
 from bear.domain.dto import RetrievalScope, SearchResponse
 from bear.domain.entities import ModelDescriptor, User
 from bear.domain.enums import ModelRole, Role
+from bear.domain.errors import ConfigurationError
 from bear.infrastructure.auth.authorization import AllowAllAuthorization
 from bear.infrastructure.config import BearSettings
 from bear.infrastructure.embeddings.local import (
@@ -28,6 +29,7 @@ from bear.infrastructure.embeddings.local import (
     LocalReranker,
     LocalSparseEncoder,
 )
+from bear.infrastructure.models.config import ModelRuntimeSettings
 from bear.infrastructure.models.manifest import ModelManifest, load_manifest
 from bear.infrastructure.models.resolver import ModelResolver
 from bear.infrastructure.persistence.qdrant_chunks import QdrantChunkRepository
@@ -42,9 +44,12 @@ from stand.state import StandConfig, StandState
 
 __all__ = [
     "DEFAULT_QDRANT_URL",
+    "MODEL_DEVICE_ENV",
+    "SUPPORTED_MODEL_DEVICES",
     "StandServices",
     "build_services",
     "create_qdrant_client",
+    "model_runtime_settings",
     "scope_for",
     "synthetic_user",
 ]
@@ -52,6 +57,30 @@ __all__ = [
 DEFAULT_QDRANT_URL = "http://127.0.0.1:6333"
 STAND_ADMIN_SUBJECT = "stand-admin"
 STAND_ADMIN_ID = uuid5(NAMESPACE_URL, "bear-stand:stand-admin")
+
+#: Env-переключатель устройства моделей стенда (REQ-S17).
+MODEL_DEVICE_ENV = "BEAR_MODEL_DEVICE"
+SUPPORTED_MODEL_DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda")
+DEFAULT_MODEL_DEVICE = "auto"
+
+
+def model_runtime_settings(
+    environ: Mapping[str, str] | None = None,
+) -> ModelRuntimeSettings:
+    """Настройки рантайма моделей из env; невалидный device — ``ConfigurationError``.
+
+    Даёт штатный CPU-режим стенда: ``BEAR_MODEL_DEVICE=cpu streamlit run stand/app.py``.
+    """
+
+    source = os.environ if environ is None else environ
+    raw = str(source.get(MODEL_DEVICE_ENV) or DEFAULT_MODEL_DEVICE).strip().lower()
+    if raw not in SUPPORTED_MODEL_DEVICES:
+        raise ConfigurationError(
+            f"{MODEL_DEVICE_ENV}: unsupported value {raw!r}; expected one of "
+            + ", ".join(SUPPORTED_MODEL_DEVICES)
+        )
+    return ModelRuntimeSettings(device=cast(Any, raw))
+
 
 
 def synthetic_user() -> User:
@@ -241,7 +270,7 @@ def build_services(
             sparse=resolution.sparse,
             rerank=resolution.rerank,
         )
-    resolver = resolver or ModelResolver(manifest)
+    resolver = resolver or ModelResolver(manifest, model_runtime_settings())
     qdrant = qdrant_client if qdrant_client is not None else create_qdrant_client(settings)
     spec = collection_spec(resolution)
     index = QdrantVectorIndex(qdrant, resolution.collection, spec)

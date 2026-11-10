@@ -11,12 +11,15 @@ from pathlib import Path
 import pytest
 
 from bear.domain.enums import Role
+from bear.domain.errors import ConfigurationError
 from bear.infrastructure.vector.qdrant import QdrantVectorIndex
 from stand.models import resolve_config
 from stand.services import (
     DEFAULT_QDRANT_URL,
+    MODEL_DEVICE_ENV,
     StandServices,
     build_services,
+    model_runtime_settings,
     scope_for,
     synthetic_user,
 )
@@ -134,5 +137,44 @@ def test_build_services_rejects_unavailable_model(manifest, config):
             unavailable,
             manifest=manifest,
             resolver=FakeResolver(),  # type: ignore[arg-type]
+            qdrant_client=FakeQdrant(),
+        )
+
+
+def test_model_runtime_settings_defaults_to_auto():
+    assert model_runtime_settings({}).device == "auto"
+
+
+def test_model_runtime_settings_reads_env(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(MODEL_DEVICE_ENV, "cpu")
+    assert model_runtime_settings().device == "cpu"
+
+
+def test_invalid_model_device_is_configuration_error(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(MODEL_DEVICE_ENV, "tpu")
+    with pytest.raises(ConfigurationError, match=MODEL_DEVICE_ENV):
+        model_runtime_settings()
+
+
+def test_build_services_uses_bear_model_device_for_resolver(
+    monkeypatch: pytest.MonkeyPatch, manifest, config
+):
+    monkeypatch.setenv(MODEL_DEVICE_ENV, "cpu")
+    services = build_services(
+        config,
+        manifest=manifest,
+        qdrant_client=FakeQdrant(),
+    )
+    assert services.resolver.settings.device == "cpu"
+
+
+def test_build_services_invalid_device_raises_configuration_error(
+    monkeypatch: pytest.MonkeyPatch, manifest, config
+):
+    monkeypatch.setenv(MODEL_DEVICE_ENV, "cuda:1")
+    with pytest.raises(ConfigurationError, match=MODEL_DEVICE_ENV):
+        build_services(
+            config,
+            manifest=manifest,
             qdrant_client=FakeQdrant(),
         )

@@ -977,7 +977,7 @@ grep -RInE "(api[_-]?key|token|secret|password)\s*[:=]\s*['\"][^'\"]+" \
 | `streamlit` не видит модели | манифест не найден/битый | `BEAR_MODELS_MANIFEST`, поля `enabled`/`available` |
 | пустая выдача | неверный `space_id`/`document_id`, пустой индекс | проверить фильтры, `stats.points` |
 | `rerank_ms=0` | `use_rerank=false`/нет реранкера | включить реранк, проверить манифест |
-| OOM | загружено несколько моделей | «Выгрузить модели», LRU-1 на роль |
+| OOM (`CUDA out of memory`) | несколько моделей в памяти / большая dense-модель на 6-ГБ GPU | «Выгрузить модели», `minilm-l6-v2`, отключить rerank, `BEAR_MODEL_DEVICE=cpu` (см. ниже) |
 | 403 diagnostics | нет роли админа | выдать `SPACE_ADMIN`/`SYSTEM_ADMIN` |
 | 401/403 в API | нет токена/membership | проверить `Authorization`/`X-User-Id` в dev |
 | `readyz` 503 | PG/Redis/MinIO/Qdrant недоступны | `docker compose ps`, логи |
@@ -988,6 +988,26 @@ grep -RInE "(api[_-]?key|token|secret|password)\s*[:=]\s*['\"][^'\"]+" \
 | `reset_state --apply` ждёт ввод | нет `--yes` и нет TTY | добавить `--yes` |
 | `status: collection_not_found` (exit 3) | Qdrant жив, коллекции ещё нет | это нормально до первой индексации |
 | `authentication required` | профиль prod без токена | передать `Authorization`; dev — `X-User-Id` |
+
+### 17.1. OOM на GPU
+
+Граф сервисов стенда кэшируется в `st.session_state` по `(config_hash, run_id)`,
+поэтому rerun страницы не создаёт второй `ModelResolver`. При смене
+конфигурации/run старый граф выгружается (`unload_all`, `gc.collect`,
+`torch.cuda.empty_cache`) **до** загрузки новых моделей.
+
+Если OOM всё равно случился (UI показывает короткое сообщение, а не traceback):
+
+1. Нажмите «Выгрузить модели» в боковой панели — кэш графа сбросится.
+2. Возьмите меньшую dense-модель `minilm-l6-v2` и/или отключите rerank.
+3. Запустите стенд на CPU:
+
+   ```bash
+   BEAR_MODEL_DEVICE=cpu streamlit run stand/app.py
+   ```
+
+`BEAR_MODEL_DEVICE` принимает `auto|cpu|cuda` (по умолчанию `auto`); невалидное
+значение даёт `ConfigurationError` до загрузки моделей.
 
 Диагностика Qdrant:
 
@@ -1030,7 +1050,9 @@ top-k детей виден отдельно.
 Новая коллекция ещё не проиндексирована. Нажать «Индексировать».
 
 **Можно ли использовать стенд без GPU?**
-Да, CPU — обязательный baseline; GPU — опция.
+Да, CPU — обязательный baseline; GPU — опция. Устройство задаётся
+`BEAR_MODEL_DEVICE=auto|cpu|cuda` (default `auto`), например
+`BEAR_MODEL_DEVICE=cpu streamlit run stand/app.py`.
 
 **Можно ли менять модель у существующего space в проде?**
 Нет «на лету»: создаётся новая конфигурация, новая коллекция, переиндексация.

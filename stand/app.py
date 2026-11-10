@@ -31,6 +31,7 @@ from stand.pages_common import (
     apply_pending_widget_reset,
     bootstrap_state,
     guard,
+    invalidate_services,
     manifest,
     schedule_widget_reset,
     services_for,
@@ -191,6 +192,7 @@ def runs_page() -> None:
     if st.button("Удалить", disabled=not confirmed, key="runs_delete_button"):
         deleted = runs.delete_run(delete_id)
         if deleted:
+            invalidate_services(run_id=delete_id)
             st.success(f"Прогон {delete_id} удалён")
             st.rerun()
         else:
@@ -219,10 +221,14 @@ def _sidebar(state) -> None:
             st.sidebar.error("Граф стенда не собран")
         else:
             unloaded = services.unload_models()
+            # Граф остаётся рабочим, но кэш сбрасываем: следующий rerun соберёт
+            # новый resolver, а не будет держать ссылку на старый (S4-T5).
+            invalidate_services(unload=False)
             st.sidebar.success(f"Выгружено моделей: {unloaded}")
             st.rerun()
 
     if st.sidebar.button("Сбросить состояние", key="sidebar_reset_state"):
+        invalidate_services()
         clear_session_state(session())
         schedule_widget_reset()
         st.sidebar.info("Состояние сессии сброшено; прогоны на диске сохранены.")

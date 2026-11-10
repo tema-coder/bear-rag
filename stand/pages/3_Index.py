@@ -11,14 +11,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import streamlit as st
-from stand.async_utils import run_sync
 
 from stand import ui
+from stand.async_utils import run_sync
 from stand.export import index_distribution, parent_distribution
 from stand.indexing import build_index, clear_index, point_rows
 from stand.models import collection_spec
 from stand.pages_common import (
     bootstrap_state,
+    failure_text,
     guard,
     hydrate_chunks,
     persist,
@@ -57,7 +58,7 @@ def _run_index(state, services: Any, *, reindex: bool) -> None:
             )
         )
     except Exception as exc:  # noqa: BLE001 - без traceback (AC-5)
-        st.error(f"Индексация не удалась: {ui.error_text(exc)}")
+        st.error(failure_text(exc, "Индексация не удалась"))
         return
 
     new_state = mark_indexed(state, result.stats)
@@ -86,7 +87,7 @@ def _delete_index(state, services: Any) -> None:
             )
         )
     except Exception as exc:  # noqa: BLE001 - без traceback
-        st.error(f"Не удалось удалить индекс: {ui.error_text(exc)}")
+        st.error(failure_text(exc, "Не удалось удалить индекс"))
         return
     new_state = mark_not_indexed(state)
     store_session_state(session(), new_state)

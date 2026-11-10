@@ -48,6 +48,25 @@ streamlit run stand/app.py
 Смена модели или параметра чанкинга меняет `config_hash` и создаёт новую
 коллекцию `rag_stand_<hash16>`; старый run остаётся в `Runs`.
 
+## Модели, устройство и память
+
+- `BEAR_MODEL_DEVICE=auto|cpu|cuda` (по умолчанию `auto`) задаёт устройство
+  локальных моделей; невалидное значение — `ConfigurationError`.
+- CPU-режим для машин без достаточной GPU-памяти:
+
+  ```bash
+  BEAR_MODEL_DEVICE=cpu streamlit run stand/app.py
+  ```
+
+- Граф сервисов кэшируется в `st.session_state` по `(config_hash, run_id)`:
+  rerun страницы не создаёт второй `ModelResolver`. При смене конфигурации или
+  run старый resolver выгружается (`unload_all`, `gc`, `torch.cuda.empty_cache`)
+  **до** загрузки новых моделей — это защита от CUDA OOM на 6-ГБ GPU.
+- «Выгрузить модели» в боковой панели освобождает память и сбрасывает кэш графа.
+  При OOM стенд показывает короткую подсказку: выгрузить модели, взять меньшую
+  dense-модель (`minilm-l6-v2`), отключить rerank или запустить с
+  `BEAR_MODEL_DEVICE=cpu`.
+
 ## Тесты и очистка
 
 ```bash

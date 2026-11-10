@@ -5,11 +5,14 @@
 использовали один и тот же bootstrap, граф сервисов и экспорт.
 
 Импорт модуля не создаёт клиентов Qdrant и не читает диск: ``bootstrap_state``
-вызывается страницей, ``build_services`` — лениво и с кэшем.
+вызывается страницей, ``build_services`` — лениво и с кэшем в
+``st.session_state`` по ``(config_hash, run_id)`` (S4-T5).
 """
 
 from __future__ import annotations
 
+import gc
+import sys
 from collections.abc import Callable, MutableMapping, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -41,23 +44,44 @@ from stand.state import (
 )
 
 __all__ = [
+    "OOM_HINT",
+    "SERVICES_CACHE_KEY",
     "WIDGET_RESET_FLAG",
     "apply_pending_widget_reset",
     "bootstrap_state",
     "config_payload_for",
     "config_widgets",
+    "failure_text",
     "guard",
     "hydrate_chunks",
+    "invalidate_services",
+    "is_oom_error",
     "manifest",
     "persist",
+    "release_services",
     "render_config_header",
     "render_export_section",
     "schedule_widget_reset",
     "services_for",
+    "services_for_state",
     "session",
 ]
 
 WIDGET_RESET_FLAG = "_stand_reset_widgets"
+SERVICES_CACHE_KEY = "_stand_services"
+
+#: Человекочитаемый OOM: короткие действия вместо текста исключения (AC-5).
+OOM_HINT = (
+    "Не хватает памяти GPU (CUDA out of memory). Нажмите «Выгрузить модели» "
+    "в боковой панели, выберите меньшую dense-модель (minilm-l6-v2), "
+    "отключите rerank или запустите стенд с BEAR_MODEL_DEVICE=cpu."
+)
+
+_OOM_MARKERS = (
+    "cuda out of memory",
+    "cuda error: out of memory",
+    "cuda_error_out_of_memory",
+)
 
 
 def session() -> MutableMapping[str, Any]:
@@ -96,15 +120,102 @@ def bootstrap_state() -> StandState:
     return store_session_state(session(), created)
 
 
-@st.cache_resource(show_spinner=False)
-def _services_cached(config: StandConfig, run_id: str) -> StandServices:
-    model_manifest = load_manifest()
-    return build_services(config, manifest=model_manifest, run_id=run_id)
+def _build_services(config: StandConfig, run_id: str) -> StandServices:
+    return build_services(config, manifest=load_manifest(), run_id=run_id)
+
+
+def _services_entry(
+    store: MutableMapping[str, Any],
+) -> tuple[tuple[str, str], StandServices] | None:
+    value = store.get(SERVICES_CACHE_KEY)
+    if not isinstance(value, tuple) or len(value) != 2:
+        return None
+    key, _services = value
+    if (
+        not isinstance(key, tuple)
+        or len(key) != 2
+        or not all(isinstance(part, str) for part in key)
+    ):
+        return None
+    return cast(tuple[tuple[str, str], StandServices], value)
+
+
+def release_services(services: Any) -> None:
+    """Освобождает модели графа: ``unload_all``, ``gc`` и CUDA-кэш (REQ-S17).
+
+    ``torch`` импортируется лениво и только если уже загружен процессом.
+    """
+
+    unload = getattr(services, "unload_models", None)
+    if callable(unload):
+        try:
+            unload()
+        except Exception:  # noqa: BLE001, S110 - сброс кэша не должен падать
+            pass
+    gc.collect()
+    torch = sys.modules.get("torch")
+    cuda = getattr(torch, "cuda", None) if torch is not None else None
+    if cuda is None:
+        return
+    try:
+        cuda.empty_cache()
+    except Exception:  # noqa: BLE001, S110 - нет GPU/драйвера — не ошибка стенда
+        pass
+
+
+def services_for_state(
+    state: StandState,
+    store: MutableMapping[str, Any],
+    *,
+    factory: Callable[[StandConfig, str], StandServices] = _build_services,
+) -> StandServices:
+    """Возвращает граф из кэша по ``(config_hash, run_id)`` или собирает новый.
+
+    При смене ключа старый граф выгружается **до** сборки нового: иначе на
+    6-ГБ GPU новая модель не помещается рядом со старой (CUDA OOM).
+    """
+
+    key = (state.config_hash, state.run_id)
+    entry = _services_entry(store)
+    if entry is not None:
+        cached_key, services = entry
+        if cached_key == key:
+            return services
+        store.pop(SERVICES_CACHE_KEY, None)
+        release_services(services)
+    services = factory(state.config, state.run_id)
+    store[SERVICES_CACHE_KEY] = (key, services)
+    return services
+
+
+def invalidate_services(
+    *,
+    store: MutableMapping[str, Any] | None = None,
+    run_id: str | None = None,
+    unload: bool = True,
+) -> int:
+    """Сбрасывает кэш графа; ``run_id`` — только если кэш относится к нему.
+
+    Возвращает число сброшенных записей (0 или 1). ``unload=False`` — когда
+    модели уже выгружены вручную («Выгрузить модели»).
+    """
+
+    target = store if store is not None else session()
+    entry = _services_entry(target)
+    if entry is None:
+        return 0
+    key, services = entry
+    if run_id is not None and key[1] != run_id:
+        return 0
+    target.pop(SERVICES_CACHE_KEY, None)
+    if unload:
+        release_services(services)
+    return 1
 
 
 def services_for(state: StandState, *, notify: bool = True) -> StandServices | None:
     try:
-        return _services_cached(state.config, state.run_id)
+        return services_for_state(state, session())
     except BearError as exc:
         if notify:
             st.warning(f"Граф стенда не собран: {ui.error_text(exc)}")
@@ -113,6 +224,27 @@ def services_for(state: StandState, *, notify: bool = True) -> StandServices | N
         if notify:
             st.warning(f"Граф стенда не собран: {ui.error_text(exc)}")
         return None
+
+
+def is_oom_error(exc: BaseException | str) -> bool:
+    """Распознаёт нехватку памяти GPU по типу/тексту без импорта torch."""
+
+    if isinstance(exc, BaseException):
+        if type(exc).__name__ in {"OutOfMemoryError", "CudaOutOfMemoryError"}:
+            return True
+        text = str(exc)
+    else:
+        text = exc
+    lowered = text.lower()
+    return any(marker in lowered for marker in _OOM_MARKERS)
+
+
+def failure_text(exc: BaseException, prefix: str) -> str:
+    """Короткий текст ошибки для UI: OOM — с действиями, остальное — как раньше."""
+
+    if is_oom_error(exc):
+        return OOM_HINT
+    return f"{prefix}: {ui.error_text(exc)}"
 
 
 def persist(state: StandState) -> None:
