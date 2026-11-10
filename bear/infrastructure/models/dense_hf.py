@@ -203,8 +203,17 @@ class HFDenseEmbedding(EmbeddingProvider):
         if query and self._entry.query_instruction:
             instruction = self._entry.query_instruction
             payload = [f"Instruct: {instruction}\nQuery:{text}" for text in payload]
+        assert self._device is not None
+        batch_size = int(self._settings.dense_batch_size)
+        vectors: list[list[float]] = []
+        with torch.inference_mode():
+            for start in range(0, len(payload), batch_size):
+                vectors.extend(self._encode_batch(payload[start : start + batch_size], torch))
+        return vectors
+
+    def _encode_batch(self, batch: list[str], torch_module: Any) -> list[list[float]]:
         inputs = self._tokenizer(
-            payload,
+            batch,
             padding=True,
             truncation=True,
             max_length=int(self._entry.max_tokens),
@@ -212,18 +221,16 @@ class HFDenseEmbedding(EmbeddingProvider):
         )
         assert self._device is not None
         inputs = {key: value.to(self._device) for key, value in inputs.items()}
-        with torch.inference_mode():
-            outputs = self._model(**inputs)
-            hidden = outputs.last_hidden_state
-            pooled = pool_hidden_state(
-                hidden,
-                inputs["attention_mask"],
-                str(self._entry.pooling),
-                torch,
-            )
-            if self._entry.normalize:
-                pooled = _l2_normalize(pooled, torch)
-            return pooled.float().cpu().tolist()
+        outputs = self._model(**inputs)
+        pooled = pool_hidden_state(
+            outputs.last_hidden_state,
+            inputs["attention_mask"],
+            str(self._entry.pooling),
+            torch_module,
+        )
+        if self._entry.normalize:
+            pooled = _l2_normalize(pooled, torch_module)
+        return pooled.float().cpu().tolist()
 
     async def embed(self, text: str) -> list[float]:
         return (await asyncio.to_thread(self._encode_sync, (text,), query=False))[0]

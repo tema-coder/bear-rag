@@ -17,7 +17,7 @@ models:
     pooling: last_token
     normalize: true
     dtype: float16
-    max_tokens: 8192
+    max_tokens: 2048
     license: Apache-2.0
     sha256: "7f275077031effd8fedc8abcab9a5ee34867546efe34bc20df9fdb0a46465adb"
     query_instruction: "Given a web search query, retrieve relevant passages that answer the query"
