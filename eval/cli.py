@@ -163,7 +163,7 @@ def _parser() -> argparse.ArgumentParser:
         "--pdf-python",
         type=Path,
         default=None,
-        help="интерпретатор PDF-воркера (default: EVAL_PDF_PYTHON или rag_parser/.venv/bin/python)",
+        help="интерпретатор PDF-воркера (default: EVAL_PDF_PYTHON или sys.executable)",
     )
 
     chunk = subparsers.add_parser(

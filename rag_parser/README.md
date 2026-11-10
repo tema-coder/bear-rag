@@ -75,9 +75,9 @@ python -m rag_parser.scripts.index_document input/gost_report.docx \
 
 ## Требования
 
-- Python **3.10+** (рабочее окружение — 3.12.14; 3.10 проверялся ранее).
-  На 3.12 установка dedoc идёт с нарушением его пинов — см. «Отклонения от ТЗ»
-  и `deploy/scripts/setup-embeddings.sh`.
+- Python **3.12** (единственное поддерживаемое окружение — venv проекта,
+  например `/home/artemi/project/RAG/.venv`, Python 3.12.14). В нём же стоят
+  Docling и EasyOCR, отдельного окружения для PDF больше нет.
 - Системная библиотека `libmagic` (для `python-magic`, проверка типа файла).
 - **LibreOffice** — обязателен для `.doc`, `.odt`, `.rtf`
   (`sudo apt-get install libreoffice-writer libreoffice-calc`).
@@ -94,18 +94,20 @@ python -m rag_parser.scripts.index_document input/gost_report.docx \
 (причина — жёсткие пины dedoc 2.8, см. «Известные ограничения и обходные пути»):
 
 ```bash
-# 1. Создание окружения (строго Python 3.10)
-python3.10 -m venv .venv && source .venv/bin/activate
+# 1. Создание окружения (Python 3.12; оно же окружение стенда/`bear`)
+python3.12 -m venv .venv && source .venv/bin/activate
 python -m pip install --upgrade pip
 pip install --no-deps dedoc==2.8
 pip install dedoc-utils==0.3.11
-pip install 'docling[easyocr]'
+# Docling + EasyOCR + img2pdf живут в том же окружении:
+# версии фиксированы в requirements.txt/constraints.txt (docling==2.143.1).
+pip install 'docling[easyocr]==2.143.1'
 # 2. Установка torch CPU отдельно (чтобы не тянуть CUDA ~1.2 ГБ)
 
 
 
-# 4. Установка остального стека
-pip install -r requirements.txt
+# 4. Установка остального стека (включая docling==2.143.1, easyocr, img2pdf)
+pip install -r requirements.txt -c constraints.txt
 
 # 5. Системная зависимость для .doc/.odt/.rtf
 sudo apt-get install libreoffice-writer libreoffice-calc
@@ -542,8 +544,8 @@ OCR недоступен в окружении, возвращается пон�
 Запуск сверки:
 
 ```bash
-rag_parser/.venv/bin/python scripts/compare_all_formats.py            # все форматы
-rag_parser/.venv/bin/python scripts/compare_all_formats.py --strict   # дельты источника — тоже ошибки
+python scripts/compare_all_formats.py            # все форматы
+python scripts/compare_all_formats.py --strict   # дельты источника — тоже ошибки
 ```
 
 Отчёт: `output/comparison_results.json`. Дельты, заложенные в самом исходнике
@@ -917,9 +919,9 @@ python -m pytest -m "not integration" \
     --cov=rag_parser.parsers --cov=rag_parser.chunkers --cov-fail-under=80
 ```
 
-Актуально: **1775 passed / 15 skipped**, 17 падений — pre-existing и не
-связаны с векторным контуром (8 × `test_docling_converter` — нет пакета
-`docling`; 9 × `test_format_parity[gost_report.pdf]` — PDF-дельта).
+Актуально: **1805 passed / 11 skipped**, **3 падения** — pre-existing и не
+связаны с векторным контуром (`test_format_parity[gost_report.pdf]`: 10 таблиц
+против эталонных 9; воспроизводится на docling 2.143.1).
 Контракт `VectorStore` единый: один и тот же набор тестов гоняется на
 `InMemoryVectorStore` и `QdrantVectorStore` (local mode, без Docker). Фикстуры: `.docx`/`.xlsx` — через
 python-docx/openpyxl, `.xls` — предсгенерирован (`test_data/sample.xls`,
@@ -1200,17 +1202,16 @@ floating-текстовые блоки по эвристическим коор�
    место, где dedoc импортирует starlette.
 
    Отдельно: у `scikit-image<=0.21.0` **нет wheels для Python 3.12** (сборка
-   из исходников падает на meson) — на 3.10/3.11 ставится штатно.
+   из исходников падает на meson) — поэтому dedoc ставится с `--no-deps`.
 
-   `requirements.txt` содержит жёсткие пины рабочих версий; отдельного
-   `constraints.txt` нет. Развёрнуто — «Известные ограничения и обходные
-   пути», п. 1.
+   `requirements.txt` содержит жёсткие пины рабочих версий; `constraints.txt`
+   фиксирует верхние границы, а `docling` — точный пин `2.143.1`.
 
-2. **Python 3.12.14 вместо 3.10–3.11.** Рабочее окружение собрано на 3.12:
-   dedoc 2.8 с ним работает, все 345 тестов зелёные. На 3.10 установка
-   «из коробки» проходит чище (scikit-image 0.21.0 имеет wheel), поэтому в
-   инструкции по установке указан 3.10 как рекомендуемый. Отличие — только в
-   способе разрешения пинов, функциональных различий нет.
+2. **Python 3.12.14 — единственное окружение.** Рабочее окружение собрано на
+   3.12: dedoc 2.8 с ним работает, тесты `rag_parser` — 1805 passed (3
+   pre-existing падения parity). Отдельного venv на 3.10 больше нет: Docling,
+   EasyOCR и img2pdf установлены в то же окружение 3.12, `dedoc` ставится с
+   `--no-deps` в обход несовместимых пинов.
 
 3. **Скоринг «Раздел N» = +4 вместо +3.** ТЗ задаёт `+3` за regex нумерации
    для всех случаев. Фактически явный «Раздел N» даёт **+4**, остальная

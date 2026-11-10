@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """PDF-воркер извлечения Markdown и дерева (B-E6).
 
-Запускается **отдельным интерпретатором** ``rag_parser/.venv/bin/python``
-(в нём есть Docling; в eval-venv 3.12 его нет). Контракт:
+Запускается **отдельным процессом** тем же интерпретатором 3.12-venv
+(``sys.executable``; в нём установлены Docling 2.143.1 и EasyOCR). Контракт:
 
 * argv: ``<pdf_path> <result_json_path>``;
 * результат — JSON-файл ``{markdown, tree, metadata, versions}``;

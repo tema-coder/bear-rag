@@ -7,9 +7,9 @@
   в ``eval/.cache`` **до** импорта ``rag_parser.core.config``, а подкласс с
   no-op :meth:`save_results` не пишет в ``rag_parser/output/`` (research §3.3);
 * **PDF subprocess** (B-E6) — :mod:`eval.datasets.pdf_worker` запускается
-  интерпретатором ``rag_parser/.venv/bin/python`` (``EVAL_PDF_PYTHON``);
-  обмен — только через JSON-файл, ``rag_parser/.venv`` не импортируется в
-  eval-процесс.
+  интерпретатором ``sys.executable`` (тот же 3.12-venv, где установлен Docling;
+  переопределяется ``EVAL_PDF_PYTHON``); обмен — только через JSON-файл,
+  PDF-воркер не импортируется в eval-процесс.
 
 Артефакты одного документа::
 
@@ -71,8 +71,9 @@ REPO_ROOT: Final[Path] = EVAL_ROOT.parent
 #: Кэш по умолчанию (gitignored ``eval/.cache/``, B-E3).
 DEFAULT_CACHE_DIR: Final[Path] = EVAL_ROOT / ".cache"
 
-#: Интерпретатор прод-venv для PDF (B-E6). Переопределяется ``EVAL_PDF_PYTHON``.
-DEFAULT_PDF_PYTHON: Final[Path] = REPO_ROOT / "rag_parser" / ".venv" / "bin" / "python"
+#: Интерпретатор для PDF-воркера (B-E6): текущий процесс, т.к. Docling стоит
+#: в том же 3.12-venv. Переопределяется ``EVAL_PDF_PYTHON``.
+DEFAULT_PDF_PYTHON: Final[Path] = Path(sys.executable)
 
 #: Таймаут одного PDF-воркера (research §5: худший файл — единицы минут).
 DEFAULT_PDF_TIMEOUT_S: Final[float] = 1800.0
@@ -284,7 +285,7 @@ def extract_dedoc(path: Path, cache_dir: Path) -> ExtractedDocument:
 
 
 def pdf_python_path(explicit: str | Path | None = None) -> Path:
-    """Интерпретатор для PDF-воркера: аргумент → ``EVAL_PDF_PYTHON`` → default."""
+    """Интерпретатор для PDF-воркера: аргумент → ``EVAL_PDF_PYTHON`` → ``sys.executable``."""
     if explicit is not None:
         return Path(explicit)
     from_env = os.environ.get("EVAL_PDF_PYTHON")
@@ -341,16 +342,17 @@ def extract_pdf(
     pdf_python: str | Path | None = None,
     timeout_s: float = DEFAULT_PDF_TIMEOUT_S,
 ) -> ExtractedDocument:
-    """Извлекает PDF отдельным процессом прод-venv (B-E6).
+    """Извлекает PDF отдельным процессом (B-E6).
 
-    ``rag_parser/.venv`` не импортируется в eval-процесс: воркер
-    (:mod:`eval.datasets.pdf_worker`) пишет результат в JSON-файл, обмен —
-    только через файловую систему.
+    Воркер (:mod:`eval.datasets.pdf_worker`) запускается интерпретатором
+    ``sys.executable`` (тот же venv с Docling) и пишет результат в JSON-файл;
+    обмен — только через файловую систему.
 
     Args:
         path: PDF-файл корпуса.
         cache_dir: каталог ``eval/.cache`` (временные файлы и result JSON).
-        pdf_python: интерпретатор воркера; по умолчанию ``EVAL_PDF_PYTHON``.
+        pdf_python: интерпретатор воркера; по умолчанию ``EVAL_PDF_PYTHON``
+            или ``sys.executable``.
         timeout_s: таймаут одного файла (research §5: OCR-страница ~27 с).
 
     Returns:
@@ -710,7 +712,8 @@ def extract_corpus(
             относительно корня репозитория.
         repo_root: база для относительного ``corpus_root`` (для тестов).
         cache_dir: кэш dedoc/PDF; по умолчанию ``eval/.cache``.
-        pdf_python: интерпретатор PDF-воркера (``EVAL_PDF_PYTHON``).
+        pdf_python: интерпретатор PDF-воркера (``EVAL_PDF_PYTHON``,
+            по умолчанию ``sys.executable``).
         pdf_timeout_s: таймаут одного PDF-воркера.
         dedoc_parser: подмена dedoc-парсера в тестах (``path, cache -> result``).
         pdf_parser: подмена PDF-парсера в тестах (``path, cache -> result``).
