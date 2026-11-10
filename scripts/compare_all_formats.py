@@ -13,11 +13,15 @@
 * счётчику подавленных строк оглавления;
 * количеству чанков, их breadcrumb и тексту.
 
-Запуск (из корня репозитория):
+Запуск (из корня репозитория, интерпретатор единого 3.12-окружения;
+``PYTHON`` — путь к нему, например ``/home/artemi/project/RAG/.venv/bin/python``):
 
-    rag_parser/.venv/bin/python scripts/compare_all_formats.py
-    rag_parser/.venv/bin/python scripts/compare_all_formats.py --format html
-    rag_parser/.venv/bin/python scripts/compare_all_formats.py --strict
+    python scripts/compare_all_formats.py
+    python scripts/compare_all_formats.py --format html
+    python scripts/compare_all_formats.py --strict
+
+    # либо без активации venv:
+    "$PYTHON" scripts/compare_all_formats.py --strict
 
 Результат печатается таблицей и сохраняется в
 ``output/comparison_results.json``.
