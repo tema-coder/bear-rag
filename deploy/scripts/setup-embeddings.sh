@@ -4,8 +4,9 @@
 #
 # Компенсация M-03 (security-I2-T6): chonkie>=1.6 требует numpy>=2.0.0, а
 # рабочий venv эксплуатируется на numpy 1.26.4. Порядок установки:
-#   1) CPU-сборка torch с официального CPU-индекса (паритет с
+#   1) torch: на Linux — CPU-сборка с официального CPU-индекса (паритет с
 #      rag_parser/requirements.txt — иначе на чистом Linux-venv приедет CUDA);
+#      на macOS (Darwin) — обычное колесо (включает MPS для Apple Silicon);
 #   2) ML-стек из rag_parser/requirements-embeddings.txt под constraints.txt;
 #   3) явный пин numpy==1.26.4;
 #   4) chonkie==1.7.0 без зависимостей (он и тянет numpy>=2);
@@ -18,7 +19,8 @@
 #                    отсутствии локального BPE-файла tiktoken).
 #                    Если torch собран не как `+cpu`, печатается WARNING и
 #                    exit 0 (нестрогий режим: сборка может быть осознанным
-#                    выбором для CUDA-хоста).
+#                    выбором для CUDA-хоста). На macOS проверка `+cpu`
+#                    пропускается: колесо под MPS идёт без локальной метки.
 #
 # Интерпретатор: переменная PYTHON (по умолчанию `python`) или --python PATH.
 # Сеть используется ТОЛЬКО в режиме install; --check-only полностью офлайновый.
@@ -38,16 +40,18 @@ CONSTRAINTS_FILE="${REPO_ROOT}/rag_parser/constraints.txt"
 
 PYTHON="${PYTHON:-python}"
 MODE="install"
+UNAME="$(uname -s)"
 
 usage() {
     cat <<'USAGE'
 Usage: setup-embeddings.sh [install|--check-only] [--python PATH]
 
-  install        install CPU torch, ML stack, pin numpy==1.26.4, chonkie --no-deps,
-                 warm the tiktoken encoding (offline-first)
+  install        install torch (CPU build on Linux, MPS-capable wheel on macOS),
+                 ML stack, pin numpy==1.26.4, chonkie --no-deps, warm the
+                 tiktoken encoding (offline-first)
   --check-only   smoke-test installed versions and the local tiktoken cache
                  without touching the network; warning (exit 0) if torch is not
-                 a `+cpu` build
+                 a `+cpu` build (skipped on macOS)
   --python PATH  interpreter to use (default: $PYTHON or `python`)
   -h, --help     show this help
 USAGE
@@ -85,7 +89,7 @@ done
 smoke_check() {
     # Версии печатаются, numpy сверяется с рабочим значением. HF-токены сюда
     # не передаются и не печатаются: проверка не ходит в сеть.
-    REPO_ROOT="${REPO_ROOT}" "$PYTHON" - <<'PY'
+    REPO_ROOT="${REPO_ROOT}" UNAME="${UNAME}" "$PYTHON" - <<'PY'
 import os
 import sys
 
@@ -135,7 +139,17 @@ print(f"tiktoken cl100k_base cached: {cached}")
 
 # R-3 (I2-T7b): эксплуатируется CPU-сборка `+cpu`; CUDA-сборка — это
 # другой билд и ~2.5 ГБ nvidia-*. Нестрогий режим: WARNING, exit 0.
-if "+cpu" not in versions.get("torch", ""):
+# На macOS колёса не имеют локальной метки `+cpu` (там MPS), предупреждение
+# неуместно — вместо него печатаем доступность MPS.
+uname = os.environ.get("UNAME", "")
+if uname == "Darwin":
+    import torch as _torch
+
+    mps_backend = getattr(getattr(_torch, "backends", None), "mps", None)
+    mps_check = getattr(mps_backend, "is_available", None)
+    mps_available = bool(mps_check()) if callable(mps_check) else False
+    print(f"mps available: {'yes' if mps_available else 'no'}")
+elif "+cpu" not in versions.get("torch", ""):
     print(
         "ПРЕДУПРЕЖДЕНИЕ: torch собран не для CPU "
         f"(torch {versions.get('torch', 'unknown')}); install ставит "
@@ -169,8 +183,13 @@ if [[ ! -f "${CONSTRAINTS_FILE}" ]]; then
     exit 1
 fi
 
-echo "==> installing CPU-only torch (parity with rag_parser/requirements.txt)"
-"$PYTHON" -m pip install "torch>=2.1.0,<3" --index-url https://download.pytorch.org/whl/cpu
+if [[ "${UNAME}" == "Darwin" ]]; then
+    echo "==> installing torch (macOS wheel, MPS-enabled — no CPU index)"
+    "$PYTHON" -m pip install "torch>=2.1.0,<3"
+else
+    echo "==> installing CPU-only torch (parity with rag_parser/requirements.txt)"
+    "$PYTHON" -m pip install "torch>=2.1.0,<3" --index-url https://download.pytorch.org/whl/cpu
+fi
 
 echo "==> installing ML stack from ${REQUIREMENTS_FILE}"
 "$PYTHON" -m pip install -r "${REQUIREMENTS_FILE}" -c "${CONSTRAINTS_FILE}"

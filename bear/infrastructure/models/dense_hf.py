@@ -19,17 +19,11 @@ from bear.domain.entities import ModelDescriptor
 from bear.domain.errors import ConfigurationError, ModelUnavailableError
 from bear.domain.ports import EmbeddingProvider
 
-from .config import ModelRuntimeSettings
+from .config import ModelRuntimeSettings, release_device_cache, resolve_torch_device
 from .fingerprint import snapshot_dir, weights_fingerprint
 from .manifest import ModelEntry, descriptor_from_entry, entry_available, entry_path
 
 __all__ = ["HFDenseEmbedding", "pool_hidden_state"]
-
-
-def _resolve_device(torch_module: Any, requested: str) -> str:
-    if requested != "auto":
-        return requested
-    return "cuda" if torch_module.cuda.is_available() else "cpu"
 
 
 def _torch_dtype(torch_module: Any, entry: ModelEntry, device: str) -> Any:
@@ -158,7 +152,7 @@ class HFDenseEmbedding(EmbeddingProvider):
                     model_name=self._entry.id,
                 ) from exc
 
-            device = _resolve_device(torch, self._settings.device)
+            device = resolve_torch_device(torch, self._settings.device)
             torch_dtype = _torch_dtype(torch, self._entry, device)
             kwargs = self._load_kwargs()
             self._verify_weights(self._source)
@@ -255,8 +249,5 @@ class HFDenseEmbedding(EmbeddingProvider):
         self._device = None
         gc.collect()
         torch = sys.modules.get("torch")
-        if torch is not None and getattr(torch, "cuda", None) is not None:
-            try:
-                torch.cuda.empty_cache()
-            except Exception:  # noqa: BLE001, S110 - диагностика не должна падать
-                pass
+        if torch is not None:
+            release_device_cache(torch)

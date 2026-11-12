@@ -150,6 +150,22 @@ def test_model_runtime_settings_reads_env(monkeypatch: pytest.MonkeyPatch):
     assert model_runtime_settings().device == "cpu"
 
 
+def test_model_runtime_settings_accepts_mps():
+    assert model_runtime_settings({"BEAR_MODEL_DEVICE": "mps"}).device == "mps"
+
+
+def test_build_services_uses_bear_model_device_mps_for_resolver(
+    monkeypatch: pytest.MonkeyPatch, manifest, config
+):
+    monkeypatch.setenv(MODEL_DEVICE_ENV, "mps")
+    services = build_services(
+        config,
+        manifest=manifest,
+        qdrant_client=FakeQdrant(),
+    )
+    assert services.resolver.settings.device == "mps"
+
+
 def test_invalid_model_device_is_configuration_error(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv(MODEL_DEVICE_ENV, "tpu")
     with pytest.raises(ConfigurationError, match=MODEL_DEVICE_ENV):
@@ -172,7 +188,8 @@ def test_build_services_invalid_device_raises_configuration_error(
     monkeypatch: pytest.MonkeyPatch, manifest, config
 ):
     monkeypatch.setenv(MODEL_DEVICE_ENV, "cuda:1")
-    with pytest.raises(ConfigurationError, match=MODEL_DEVICE_ENV):
+    # BearSettings читает BEAR_MODEL_DEVICE и валидирует его до сборки графа.
+    with pytest.raises(ConfigurationError, match="model_device"):
         build_services(
             config,
             manifest=manifest,

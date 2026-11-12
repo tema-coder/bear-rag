@@ -20,6 +20,7 @@ __all__ = [
     "ALLOWED_ACL_MODES",
     "ALLOWED_AUTH_MODES",
     "ALLOWED_EMBEDDING_MODES",
+    "ALLOWED_MODEL_DEVICES",
     "ALLOWED_PROFILES",
     "ALLOWED_QDRANT_MODES",
     "ALLOWED_RERANK_MODES",
@@ -32,6 +33,7 @@ ALLOWED_PROFILES = frozenset({"stand", "dev", "prod"})
 ALLOWED_AUTH_MODES = frozenset({"dev", "oidc"})
 ALLOWED_ACL_MODES = frozenset({"enforce", "allow_all"})
 ALLOWED_EMBEDDING_MODES = frozenset({"infinity", "local"})
+ALLOWED_MODEL_DEVICES = frozenset({"auto", "cpu", "cuda", "mps"})
 ALLOWED_SPARSE_MODES = frozenset({"infinity", "local"})
 ALLOWED_RERANK_MODES = frozenset({"infinity", "local", "none"})
 ALLOWED_QDRANT_MODES = frozenset({"server", "local"})
@@ -113,6 +115,8 @@ class BearSettings(BaseSettings):
 
     # --- модели / чанкинг ------------------------------------------------ #
     models_manifest: str | None = None
+    # auto: CUDA → MPS → CPU (MPS — GPU на Apple Silicon).
+    model_device: str = "auto"
     dense_model_id: str = "qwen3-embedding-0.6b"
     sparse_model_id: str = "opensearch-neural-sparse-multilingual-v1"
     rerank_model_id: str | None = "qwen3-reranker-0.6b"
@@ -158,6 +162,11 @@ class BearSettings(BaseSettings):
     @classmethod
     def _validate_embedding_mode(cls, value: str) -> str:
         return _require_choice(value, ALLOWED_EMBEDDING_MODES, "embedding_mode")
+
+    @field_validator("model_device")
+    @classmethod
+    def _validate_model_device(cls, value: str) -> str:
+        return _require_choice(value, ALLOWED_MODEL_DEVICES, "model_device")
 
     @field_validator("sparse_mode")
     @classmethod

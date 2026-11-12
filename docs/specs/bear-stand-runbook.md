@@ -96,7 +96,7 @@ Async-адаптеры `bear/` — `docs/ADR/ADR-017-async-bear-and-adapters.md`
   окружение 3.12 (`docling==2.143.1`, `easyocr==1.7.2`), PDF и изображения
   поддерживаются. `degraded` с причиной `docling` возможен только если эти
   пакеты/модели отсутствуют в окружении.
-- CUDA не обязательна: CPU — базовый режим, GPU — опция.
+- CUDA/MPS не обязательны: CPU — базовый режим, GPU — опция.
 
 ### 2.2. Активация окружения
 
@@ -1006,8 +1006,9 @@ grep -RInE "(api[_-]?key|token|secret|password)\s*[:=]\s*['\"][^'\"]+" \
    BEAR_MODEL_DEVICE=cpu streamlit run stand/app.py
    ```
 
-`BEAR_MODEL_DEVICE` принимает `auto|cpu|cuda` (по умолчанию `auto`); невалидное
-значение даёт `ConfigurationError` до загрузки моделей.
+`BEAR_MODEL_DEVICE` принимает `auto|cpu|cuda|mps` (по умолчанию `auto`); невалидное
+значение даёт `ConfigurationError` до загрузки моделей. `auto` выбирает
+CUDA → MPS (Apple Silicon) → CPU.
 
 Диагностика Qdrant:
 
@@ -1051,7 +1052,7 @@ top-k детей виден отдельно.
 
 **Можно ли использовать стенд без GPU?**
 Да, CPU — обязательный baseline; GPU — опция. Устройство задаётся
-`BEAR_MODEL_DEVICE=auto|cpu|cuda` (default `auto`), например
+`BEAR_MODEL_DEVICE=auto|cpu|cuda|mps` (default `auto`), например
 `BEAR_MODEL_DEVICE=cpu streamlit run stand/app.py`.
 
 **Можно ли менять модель у существующего space в проде?**

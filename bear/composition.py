@@ -523,7 +523,9 @@ async def build_services(settings: BearSettings) -> Services:
         dense_model_id=dense.id,
         sparse_model_id=sparse.id,
     )
-    resolver = ModelResolver(manifest, ModelRuntimeSettings())
+    resolver = ModelResolver(
+        manifest, ModelRuntimeSettings(device=cast(Any, settings.model_device))
+    )
 
     if settings.profile in {"stand", "dev"}:
         services = _build_memory_services(

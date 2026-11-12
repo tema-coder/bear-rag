@@ -19,7 +19,12 @@ from bear.domain.entities import ModelDescriptor
 from bear.domain.errors import ConfigurationError, ModelUnavailableError
 from bear.domain.ports import Reranker
 
-from .config import DEFAULT_RERANK_INSTRUCTION, ModelRuntimeSettings
+from .config import (
+    DEFAULT_RERANK_INSTRUCTION,
+    ModelRuntimeSettings,
+    release_device_cache,
+    resolve_torch_device,
+)
 from .manifest import ModelEntry, descriptor_from_entry, entry_available
 
 __all__ = [
@@ -109,11 +114,6 @@ class Qwen3Reranker(Reranker):
         self._yes_id: int | None = None
         self._source = str(entry.model_name)
 
-    def _resolve_device(self, torch_module: Any) -> str:
-        if self._settings.device != "auto":
-            return self._settings.device
-        return "cuda" if torch_module.cuda.is_available() else "cpu"
-
     def _load(self) -> None:
         if self._model is not None:
             return
@@ -129,7 +129,7 @@ class Qwen3Reranker(Reranker):
                     role="rerank",
                     model_name=self._entry.id,
                 ) from exc
-            device = self._resolve_device(torch)
+            device = resolve_torch_device(torch, self._settings.device)
             dtype = torch.float16 if (self._entry.dtype == "float16" and device == "cuda") else torch.float32
             kwargs = _load_kwargs(self._entry)
             try:
@@ -220,8 +220,5 @@ class Qwen3Reranker(Reranker):
         self._device = None
         gc.collect()
         torch = sys.modules.get("torch")
-        if torch is not None and getattr(torch, "cuda", None) is not None:
-            try:
-                torch.cuda.empty_cache()
-            except Exception:  # noqa: BLE001, S110
-                pass
+        if torch is not None:
+            release_device_cache(torch)

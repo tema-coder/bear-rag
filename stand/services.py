@@ -60,7 +60,7 @@ STAND_ADMIN_ID = uuid5(NAMESPACE_URL, "bear-stand:stand-admin")
 
 #: Env-переключатель устройства моделей стенда (REQ-S17).
 MODEL_DEVICE_ENV = "BEAR_MODEL_DEVICE"
-SUPPORTED_MODEL_DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda")
+SUPPORTED_MODEL_DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda", "mps")
 DEFAULT_MODEL_DEVICE = "auto"
 
 
@@ -70,6 +70,7 @@ def model_runtime_settings(
     """Настройки рантайма моделей из env; невалидный device — ``ConfigurationError``.
 
     Даёт штатный CPU-режим стенда: ``BEAR_MODEL_DEVICE=cpu streamlit run stand/app.py``.
+    ``auto`` выбирает CUDA → MPS → CPU, ``mps`` — GPU на Apple Silicon.
     """
 
     source = os.environ if environ is None else environ

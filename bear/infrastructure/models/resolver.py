@@ -2,7 +2,7 @@
 
 Одновременно загружена максимум одна dense, одна sparse и одна rerank-модель.
 Переключение id в роли выгружает предыдущую модель (сброс ссылок,
-``gc.collect()``, ``torch.cuda.empty_cache()`` при уже импортированном torch).
+``gc.collect()``, очистка CUDA-/MPS-кэша при уже импортированном torch).
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from bear.domain.enums import ModelRole
 from bear.domain.errors import ConfigurationError, ModelUnavailableError
 from bear.domain.ports import EmbeddingProvider, Reranker, SparseEncoder
 
-from .config import ModelRuntimeSettings
+from .config import ModelRuntimeSettings, release_device_cache
 from .dense_hf import HFDenseEmbedding
 from .manifest import (
     REPO_ROOT,
@@ -207,8 +207,5 @@ class ModelResolver:
                 unload()
         gc.collect()
         torch = sys.modules.get("torch")
-        if torch is not None and getattr(torch, "cuda", None) is not None:
-            try:
-                torch.cuda.empty_cache()
-            except Exception:  # noqa: BLE001, S110 - диагностика не должна падать
-                pass
+        if torch is not None:
+            release_device_cache(torch)

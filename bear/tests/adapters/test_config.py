@@ -91,3 +91,17 @@ def test_chunking_config_is_canonical_copy() -> None:
     second = settings.chunking_config()
     first["chunk_size"] = 999
     assert second["chunk_size"] == 128
+
+
+def test_model_device_defaults_to_auto() -> None:
+    assert BearSettings().model_device == "auto"
+
+
+@pytest.mark.parametrize("device", ["auto", "cpu", "cuda", "mps"])
+def test_model_device_accepts_supported_values(device: str) -> None:
+    assert BearSettings(model_device=device).model_device == device
+
+
+def test_model_device_rejects_unknown_value() -> None:
+    with pytest.raises(ConfigurationError, match="model_device"):
+        BearSettings(model_device="tpu")

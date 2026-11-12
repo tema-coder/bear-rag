@@ -72,7 +72,7 @@ SERVICES_CACHE_KEY = "_stand_services"
 
 #: Человекочитаемый OOM: короткие действия вместо текста исключения (AC-5).
 OOM_HINT = (
-    "Не хватает памяти GPU (CUDA out of memory). Нажмите «Выгрузить модели» "
+    "Не хватает памяти GPU (CUDA/MPS out of memory). Нажмите «Выгрузить модели» "
     "в боковой панели, выберите меньшую dense-модель (minilm-l6-v2), "
     "отключите rerank или запустите стенд с BEAR_MODEL_DEVICE=cpu."
 )
@@ -81,6 +81,8 @@ _OOM_MARKERS = (
     "cuda out of memory",
     "cuda error: out of memory",
     "cuda_error_out_of_memory",
+    "mps backend out of memory",
+    "mps allocated",
 )
 
 

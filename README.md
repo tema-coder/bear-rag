@@ -106,6 +106,10 @@
 - Sparse: OpenSearch neural-sparse, MILCO-300m/650m, `lexical`, `stub`.
 - Провайдеры локальные (`local`) или через Infinity (`infinity`); режим
   задаётся `BEAR_EMBEDDING_MODE`, `BEAR_SPARSE_MODE`, `BEAR_RERANK_MODE`.
+- Устройство локальных моделей: `BEAR_MODEL_DEVICE=auto|cpu|cuda|mps`;
+  `auto` выбирает CUDA → MPS (Apple Silicon) → CPU. В `prod` с
+  `BEAR_*_MODE=infinity` локальные веса не загружаются — инференс на
+  Infinity-сервисе.
 - Батчи: dense — `EMBEDDING_BATCH_SIZE`, sparse — `SPARSE_BATCH_SIZE`;
   битые/нефинитные векторы отбрасываются с ошибкой до записи.
 - Код: `bear/infrastructure/models/`, `bear/infrastructure/embeddings/`,
@@ -294,7 +298,9 @@ Presentation (FastAPI)      Worker (Redis Streams)
 - **Docker + Docker Compose v2** — для Qdrant и полного стека BEAR.
 - **LibreOffice** — для `.doc/.odt/.rtf` и конвертации `.xls`.
 - **Docling + EasyOCR** — для `.pdf/.png/.jpg/.jpeg`; стоят в том же venv.
-- **CUDA не обязательна**: CPU — базовый режим, GPU — опция.
+- **CUDA/MPS не обязательны**: CPU — базовый режим, GPU — опция (NVIDIA CUDA или Apple MPS).
+- **macOS**: Apple Silicon — MPS (`BEAR_MODEL_DEVICE=auto|mps`), Intel — CPU;
+  нужны Docker Desktop, LibreOffice, `poppler` и `libmagic` (brew).
 - Модели — из `configs/models.yaml`; веса скачиваются/берутся из HF-кэша
   или локальных каталогов. В git весов нет.
 
@@ -303,6 +309,9 @@ Presentation (FastAPI)      Worker (Redis Streams)
 `streamlit 1.66.1`, `fastapi 0.154.0`, `qdrant-client 1.20.0`,
 `sqlalchemy 2.1.8`, `alembic 1.20.1`, `redis 8.1.0`, `minio 7.2.20`,
 `chonkie 1.7.0`, `dedoc 2.8`.
+
+Версии выше — для Linux-окружения; на macOS будет обычная torch-сборка с MPS,
+а не `+cu130`.
 
 ---
 
@@ -413,8 +422,16 @@ streamlit run stand/app.py --server.port 8501 --server.headless true
 BEAR_MODEL_DEVICE=cpu streamlit run stand/app.py
 ```
 
-`BEAR_MODEL_DEVICE=auto|cpu|cuda` (по умолчанию `auto`). Невалидное значение
-даёт `ConfigurationError` до загрузки моделей.
+`BEAR_MODEL_DEVICE=auto|cpu|cuda|mps` (по умолчанию `auto`). `auto` выбирает
+CUDA → MPS (Apple Silicon) → CPU; явные `cpu`/`cuda`/`mps` используются как
+есть. Невалидное значение даёт `ConfigurationError` до загрузки моделей.
+
+Проверено на Linux (GTX 1660, 6 ГБ): при `auto` Qwen3-Embedding, OpenSearch
+sparse и Qwen3-Reranker загружаются на `cuda`, векторы возвращаются как
+CPU-списки. Тексты документов и чанков стенд держит в RAM/`stand/runs/`, а не
+в VRAM; в VRAM живут только веса и активации моделей. В `prod` при
+`BEAR_EMBEDDING_MODE=infinity`/`BEAR_SPARSE_MODE=infinity` локальные веса не
+загружаются вообще — инференс выполняет Infinity.
 
 ### 6.5. Страницы
 
@@ -489,6 +506,51 @@ python -m stand.scripts.acceptance --only .docx --no-index
 
 ---
 
+### 6.9. macOS (Apple Silicon / Intel)
+
+Стенд и `bear` — обычный Python-код: на macOS работают Python 3.12,
+Streamlit, FastAPI, worker, а Qdrant/PostgreSQL/MinIO/Redis поднимаются в
+Docker Desktop.
+
+```bash
+xcode-select --install
+brew install python@3.12
+brew install --cask docker libreoffice
+brew install poppler libmagic
+
+cd <repo>
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -U pip
+python -m pip install -r rag_parser/requirements.txt -c rag_parser/constraints.txt
+deploy/scripts/setup-embeddings.sh install --python "$(command -v python)"
+python -m pip install -r bear/requirements.txt
+```
+
+На Darwin `setup-embeddings.sh` ставит обычное torch-колесо с MPS, а не
+CPU-индекс. Проверка:
+
+```bash
+python -c "import torch; print(torch.__version__, torch.backends.mps.is_available())"
+```
+
+- **Apple Silicon:** `BEAR_MODEL_DEVICE=auto` → `mps`, если CUDA нет; можно
+  явно `BEAR_MODEL_DEVICE=mps`. Если конкретная модель/оператор не поддержана
+  MPS, запустите `BEAR_MODEL_DEVICE=cpu`.
+- **Intel Mac:** MPS нет, `auto` → `cpu`; модели работают, но медленнее.
+- **Docker Desktop for Mac:** Qdrant/PG/MinIO/Redis — в контейнерах, порты
+  только loopback; `deploy/scripts/qdrant.sh up` и
+  `docker compose -f deploy/bear/docker-compose.yml up -d` работают.
+- **PDF/OCR:** `docling`/`easyocr` на Apple Silicon могут требовать нативные
+  колёса; при проблемах используйте `--skip-images` в acceptance или
+  `degraded`-статус. `.doc/.odt/.rtf` требуют LibreOffice.
+- **Проверка:** в этом репозитории macOS-прогон не выполнялся (окружение —
+  Linux). Инструкция основана на коде и зависимостях, MPS-путь покрыт
+  fake-torch тестами; на реальном Mac прогоните
+  `setup-embeddings.sh --check-only` и один прогон стенда.
+
+---
+
 ## 7. Прод-срез `bear/`: запуск
 
 ### 7.1. Инфраструктура
@@ -506,6 +568,11 @@ docker compose --project-directory deploy/bear \
   --env-file deploy/bear/.env.example \
   -f deploy/bear/docker-compose.yml config --quiet
 ```
+
+В `prod` оригиналы документов лежат в MinIO, метаданные/статусы/чанки — в
+PostgreSQL, векторы — в Qdrant. В VRAM находятся только веса и активации
+моделей; текст документа в виде тензоров на GPU не хранится. Стенд, наоборот,
+держит тексты документа/чанков в RAM и `stand/runs/`, а векторы — в Qdrant.
 
 ### 7.2. Миграции
 
@@ -650,8 +717,8 @@ BEAR_QDRANT_INTEGRATION=1 python -m pytest bear/tests -m integration -q
 
 | Проверка | Результат |
 |---|---|
-| `pytest bear/tests -m "not integration"` | **414 passed, 1 skipped, 6 deselected** |
-| `pytest stand/tests` | **133 passed** |
+| `pytest bear/tests -m "not integration"` | **433 passed, 1 skipped, 6 deselected** |
+| `pytest stand/tests` | **135 passed** |
 | `pytest bear/tests stand/tests -m stand_smoke` | **20 passed, 1 skipped** |
 | `pytest bear/tests/persistence` | **9 passed, 1 skipped** |
 | `pytest rag_parser/tests -m "not integration"` | **1805 passed, 11 skipped, 3 failed** (pre-existing PDF parity, см. ниже) |
@@ -717,7 +784,7 @@ grep -RInE "(api[_-]?key|token|secret|password)[[:space:]]*[:=][[:space:]]*['\"]
   всех сущностей, включая `StoredObjectRepository` (PG + memory).
 - **Адаптеры:** Qdrant, MinIO, Redis Streams/cache, Infinity, локальные
   HF-модели, dev/OIDC-auth, allow-all только stand/dev.
-- **Тесты:** 414 bear + 133 stand, smoke 20; contract-тесты портов и
+- **Тесты:** 433 bear + 135 stand, smoke 20; contract-тесты портов и
   репозиториев; API 401/403/404/202/200; security-гейт.
 - **Эксплуатация:** `docker-compose`, `.env.example`, bootstrap, `/healthz`,
   `/readyz`, graceful shutdown worker, DLQ.
@@ -745,8 +812,8 @@ grep -RInE "(api[_-]?key|token|secret|password)[[:space:]]*[:=][[:space:]]*['\"]
 ### 11.3. Release checklist
 
 - [x] `ruff check bear stand` — чисто.
-- [x] `pytest bear/tests -m "not integration"` — 414 passed.
-- [x] `pytest stand/tests` — 133 passed.
+- [x] `pytest bear/tests -m "not integration"` — 433 passed.
+- [x] `pytest stand/tests` — 135 passed.
 - [x] `stand_smoke` — 20 passed.
 - [x] `alembic upgrade head --sql` — exit 0.
 - [x] `docker compose ... config --quiet` — exit 0.
@@ -776,6 +843,7 @@ grep -RInE "(api[_-]?key|token|secret|password)[[:space:]]*[:=][[:space:]]*['\"]
 | Пустая выдача | неверный `space_id`/`document_id`, пустой индекс | проверить фильтры и `stats.points` |
 | `rerank_ms=0` | `use_rerank=false`/нет реранкера | включить реранк, проверить манифест |
 | OOM (`CUDA out of memory`) | несколько моделей/большая dense на 6 ГБ | «Выгрузить модели», `minilm-l6-v2`, отключить rerank, `BEAR_MODEL_DEVICE=cpu` |
+| `MPS backend out of memory` / unsupported op | модель/оператор не поддержан Apple MPS | `BEAR_MODEL_DEVICE=cpu`, меньшая dense-модель, отключить rerank |
 | 403 diagnostics | нет роли админа | выдать `SPACE_ADMIN`/`SYSTEM_ADMIN` |
 | 401/403 в API | нет токена/membership | проверить `Authorization`/`X-User-Id` в dev |
 | `readyz` 503 | PG/Redis/MinIO/Qdrant недоступны | `docker compose ps`, логи |

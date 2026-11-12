@@ -23,7 +23,7 @@ from bear.domain.entities import ModelDescriptor, SparseVector
 from bear.domain.errors import ConfigurationError, ModelUnavailableError
 from bear.domain.ports import SparseEncoder
 
-from .config import ModelRuntimeSettings
+from .config import ModelRuntimeSettings, release_device_cache
 from .fingerprint import remote_code_fingerprint, weights_fingerprint
 from .manifest import ModelEntry, descriptor_from_entry, entry_available, entry_path
 
@@ -217,8 +217,5 @@ class MilcoSparseEncoder(SparseEncoder):
         self._model = None
         gc.collect()
         torch = sys.modules.get("torch")
-        if torch is not None and getattr(torch, "cuda", None) is not None:
-            try:
-                torch.cuda.empty_cache()
-            except Exception:  # noqa: BLE001, S110
-                pass
+        if torch is not None:
+            release_device_cache(torch)

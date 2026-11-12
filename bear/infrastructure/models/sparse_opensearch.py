@@ -30,7 +30,7 @@ from bear.domain.entities import ModelDescriptor, SparseVector
 from bear.domain.errors import ConfigurationError, ModelUnavailableError
 from bear.domain.ports import SparseEncoder
 
-from .config import ModelRuntimeSettings
+from .config import ModelRuntimeSettings, release_device_cache, resolve_torch_device
 from .fingerprint import snapshot_dir, weights_fingerprint
 from .manifest import ModelEntry, descriptor_from_entry, entry_available, entry_path
 
@@ -117,11 +117,6 @@ class OpenSearchSparseEncoder(SparseEncoder):
         self._source = _resolve_source(entry)
 
     # --- загрузка ------------------------------------------------------ #
-    def _resolve_device(self, torch_module: Any) -> str:
-        if self._settings.device != "auto":
-            return self._settings.device
-        return "cuda" if torch_module.cuda.is_available() else "cpu"
-
     def _load_tokenizer(self) -> None:
         if self._tokenizer is not None:
             return
@@ -164,7 +159,7 @@ class OpenSearchSparseEncoder(SparseEncoder):
                     role="sparse",
                     model_name=self._entry.id,
                 ) from exc
-            device = self._resolve_device(torch)
+            device = resolve_torch_device(torch, self._settings.device)
             if self._settings.verify_weights and self._entry.sha256 != "internal":
                 root = (
                     entry_path(self._entry)
@@ -324,11 +319,8 @@ class OpenSearchSparseEncoder(SparseEncoder):
         self._device = None
         gc.collect()
         torch = sys.modules.get("torch")
-        if torch is not None and getattr(torch, "cuda", None) is not None:
-            try:
-                torch.cuda.empty_cache()
-            except Exception:  # noqa: BLE001, S110
-                pass
+        if torch is not None:
+            release_device_cache(torch)
 
 
 class LexicalSparseEncoder(SparseEncoder):
