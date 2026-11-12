@@ -20,6 +20,7 @@ from bear.domain.entities import (
     Space,
     SpaceMembership,
     SpaceRetrievalConfig,
+    StoredObject,
     Tenant,
     User,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "InMemorySpaceMembershipRepository",
     "InMemorySpaceRepository",
     "InMemorySpaceRetrievalConfigRepository",
+    "InMemoryStoredObjectRepository",
     "InMemoryTenantRepository",
     "InMemoryUserRepository",
     "build_memory_repositories",
@@ -388,6 +390,49 @@ class InMemorySpaceRetrievalConfigRepository:
         return updated
 
 
+class InMemoryStoredObjectRepository:
+    """Объекты S3/MinIO; связь с документом хранится в ``metadata``."""
+
+    def __init__(self) -> None:
+        self._items: dict[UUID, StoredObject] = {}
+
+    async def create(self, stored_object: StoredObject) -> StoredObject:
+        if stored_object.id in self._items:
+            raise ConflictError("stored object already exists")
+        if any(
+            item.object_key == stored_object.object_key
+            for item in self._items.values()
+        ):
+            raise ConflictError("stored object key already exists")
+        self._items[stored_object.id] = stored_object
+        return stored_object
+
+    async def get(self, object_id: UUID) -> StoredObject | None:
+        return self._items.get(object_id)
+
+    async def list_by_document(
+        self,
+        document_id: UUID,
+        document_version: int | None = None,
+    ) -> list[StoredObject]:
+        items = [
+            item
+            for item in self._items.values()
+            if str(item.metadata.get("document_id")) == str(document_id)
+            and (
+                document_version is None
+                or str(item.metadata.get("document_version")) == str(document_version)
+            )
+        ]
+        return sorted(items, key=lambda item: str(item.id))
+
+    async def delete(self, object_id: UUID) -> bool:
+        if object_id not in self._items:
+            return False
+        del self._items[object_id]
+        return True
+
+
 class InMemoryRepositories:
     """Набор in-memory репозиториев с общим хранилищем членства."""
 
@@ -400,6 +445,7 @@ class InMemoryRepositories:
         self.job = InMemoryIngestionJobRepository()
         self.chunk = InMemoryChunkRepository()
         self.retrieval_config = InMemorySpaceRetrievalConfigRepository()
+        self.object = InMemoryStoredObjectRepository()
 
 
 def build_memory_repositories() -> InMemoryRepositories:

@@ -22,6 +22,7 @@ from bear.domain.entities import (
     Space,
     SpaceMembership,
     SpaceRetrievalConfig,
+    StoredObject,
     Tenant,
     User,
 )
@@ -40,6 +41,7 @@ from bear.domain.ports import (
     SpaceMembershipRepository,
     SpaceRepository,
     SpaceRetrievalConfigRepository,
+    StoredObjectRepository,
     TenantRepository,
     UserRepository,
 )
@@ -60,6 +62,7 @@ class PersistenceRepositories(Protocol):
     job: IngestionJobRepository
     chunk: ChunkRepository
     retrieval_config: SpaceRetrievalConfigRepository
+    object: StoredObjectRepository
 
 
 def _now() -> datetime:
@@ -89,6 +92,17 @@ def _chunk(
         block_type=ContentBlockType.TEXT,
         metadata={"sequence": sequence},
     )
+
+
+def _assert_same_object(stored: StoredObject, expected: StoredObject) -> None:
+    """``stored_objects`` в D.1 не хранит ``created_at`` — сравниваем остальное."""
+
+    assert stored.id == expected.id
+    assert stored.object_key == expected.object_key
+    assert stored.mime_type == expected.mime_type
+    assert stored.size == expected.size
+    assert stored.checksum == expected.checksum
+    assert dict(stored.metadata) == dict(expected.metadata)
 
 
 async def run_persistence_contract(repos: PersistenceRepositories) -> None:
@@ -324,6 +338,86 @@ async def run_persistence_contract(repos: PersistenceRepositories) -> None:
     await repos.chunk.create_many(extra)
     assert await repos.chunk.delete_by_document(replacement.id) == 2
     assert await repos.chunk.list_by_document_version(replacement.id, 3) == []
+
+    # ----- stored objects: create/get/list_by_document/delete -------------
+    original = StoredObject(
+        object_key=f"objects/{suffix}/original.pdf",
+        mime_type="application/pdf",
+        size=42,
+        checksum=f"sha-{suffix}",
+        metadata={
+            "document_id": str(replacement.id),
+            "document_version": 1,
+            "kind": "original",
+        },
+    )
+    assert await repos.object.create(original) == original
+    stored_original = await repos.object.get(original.id)
+    assert stored_original is not None
+    _assert_same_object(stored_original, original)
+    assert await repos.object.get(uuid4()) is None
+
+    attachment_v1 = StoredObject(
+        object_key=f"objects/{suffix}/image-v1.png",
+        mime_type="image/png",
+        size=10,
+        metadata={
+            "document_id": str(replacement.id),
+            "document_version": 1,
+            "kind": "attachment",
+        },
+    )
+    attachment_v2 = StoredObject(
+        object_key=f"objects/{suffix}/image-v2.png",
+        mime_type="image/png",
+        size=11,
+        metadata={
+            "document_id": str(replacement.id),
+            "document_version": 2,
+            "kind": "attachment",
+        },
+    )
+    foreign = StoredObject(
+        object_key=f"objects/{suffix}/foreign.pdf",
+        size=1,
+        metadata={
+            "document_id": str(second.id),
+            "document_version": 1,
+            "kind": "original",
+        },
+    )
+    for item in (attachment_v1, attachment_v2, foreign):
+        await repos.object.create(item)
+
+    assert [item.id for item in await repos.object.list_by_document(replacement.id)] == sorted(
+        (original.id, attachment_v1.id, attachment_v2.id), key=str
+    )
+    assert [
+        item.id for item in await repos.object.list_by_document(replacement.id, 1)
+    ] == sorted((original.id, attachment_v1.id), key=str)
+    assert await repos.object.list_by_document(replacement.id, 99) == []
+    # изоляция по document_id
+    assert [
+        item.id for item in await repos.object.list_by_document(second.id)
+    ] == [foreign.id]
+    assert await repos.object.list_by_document(uuid4()) == []
+
+    with pytest.raises(ConflictError):
+        await repos.object.create(
+            StoredObject(
+                object_key=original.object_key,
+                size=1,
+                metadata={"document_id": str(replacement.id), "document_version": 1},
+            )
+        )
+
+    assert await repos.object.delete(original.id) is True
+    assert await repos.object.get(original.id) is None
+    assert await repos.object.delete(original.id) is False
+    assert await repos.object.delete(uuid4()) is False
+    assert [
+        item.id for item in await repos.object.list_by_document(replacement.id)
+    ] == sorted((attachment_v1.id, attachment_v2.id), key=str)
 
     # ----- space retrieval config -----------------------------------------
     config = SpaceRetrievalConfig(

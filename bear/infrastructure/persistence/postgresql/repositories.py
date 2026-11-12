@@ -29,6 +29,7 @@ from bear.domain.entities import (
     Space,
     SpaceMembership,
     SpaceRetrievalConfig,
+    StoredObject,
     Tenant,
     User,
 )
@@ -41,6 +42,7 @@ from bear.infrastructure.persistence.postgresql.models import (
     SpaceMembershipRow,
     SpaceRetrievalConfigRow,
     SpaceRow,
+    StoredObjectRow,
     TenantRow,
     UserRow,
 )
@@ -53,6 +55,7 @@ __all__ = [
     "PostgresSpaceMembershipRepository",
     "PostgresSpaceRepository",
     "PostgresSpaceRetrievalConfigRepository",
+    "PostgresStoredObjectRepository",
     "PostgresTenantRepository",
     "PostgresUserRepository",
     "build_postgres_repositories",
@@ -395,6 +398,44 @@ class PostgresSpaceRetrievalConfigRepository(_BaseRepository):
         return updated
 
 
+class PostgresStoredObjectRepository(_BaseRepository):
+    """Объекты S3/MinIO; связь с документом живёт в ``metadata``."""
+
+    async def create(self, stored_object: StoredObject) -> StoredObject:
+        self._session.add(StoredObjectRow.from_domain(stored_object))
+        await self._commit()
+        return stored_object
+
+    async def get(self, object_id: UUID) -> StoredObject | None:
+        row = await self._session.get(StoredObjectRow, object_id)
+        return None if row is None else row.to_domain()
+
+    async def list_by_document(
+        self,
+        document_id: UUID,
+        document_version: int | None = None,
+    ) -> list[StoredObject]:
+        stmt = select(StoredObjectRow).where(
+            StoredObjectRow.meta["document_id"].astext == str(document_id)
+        )
+        if document_version is not None:
+            stmt = stmt.where(
+                StoredObjectRow.meta["document_version"].astext
+                == str(document_version)
+            )
+        stmt = stmt.order_by(StoredObjectRow.id.asc())
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return [row.to_domain() for row in rows]
+
+    async def delete(self, object_id: UUID) -> bool:
+        row = await self._session.get(StoredObjectRow, object_id)
+        if row is None:
+            return False
+        await self._session.delete(row)
+        await self._commit()
+        return True
+
+
 class PostgresRepositories:
     """Набор репозиториев, разделяющих одну ``AsyncSession``."""
 
@@ -408,6 +449,7 @@ class PostgresRepositories:
         self.job = PostgresIngestionJobRepository(session)
         self.chunk = PostgresChunkRepository(session)
         self.retrieval_config = PostgresSpaceRetrievalConfigRepository(session)
+        self.object = PostgresStoredObjectRepository(session)
 
 
 def build_postgres_repositories(session: AsyncSession) -> PostgresRepositories:

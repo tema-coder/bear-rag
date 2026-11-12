@@ -71,7 +71,7 @@ python -m rag_parser.scripts.index_document input/gost_report.docx \
     --search "пожарная безопасность"
 ```
 
-Подробности — «Векторный контур», «Конфигурация», `deploy/qdrant/README.md`.
+Подробности — «Векторный контур», «Конфигурация», `deploy/qdrant/GUIDE.md`.
 
 ## Требования
 
@@ -234,7 +234,7 @@ deploy/scripts/qdrant.sh down     # volume qdrant_storage сохраняется
 ```
 
 Стенд публикуется только на `127.0.0.1` (порты 6333/6334). Детали — в
-`deploy/qdrant/README.md`. Коллекция создаётся клиентом при первом
+`deploy/qdrant/GUIDE.md`. Коллекция создаётся клиентом при первом
 `get_services()` (named-векторы `dense`/`sparse`, payload-индексы, при
 `QDRANT_SPARSE_IDF=true` — `modifier=idf`).
 

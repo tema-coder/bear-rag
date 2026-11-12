@@ -558,6 +558,7 @@ def build_process_document_use_case(services: Services) -> ProcessDocumentUseCas
         services.resolver,
         services.settings,
         configs=repositories.retrieval_config,
+        objects=repositories.object,
     )
 
 

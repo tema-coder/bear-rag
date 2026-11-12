@@ -1427,9 +1427,8 @@ class TestEnvironmentExamples:
         assert "VECTOR_STORE=qdrant" in example
 
     def test_qdrant_readme_explains_memory_default(self) -> None:
-        readme = (REPO_ROOT / "deploy" / "qdrant" / "README.md").read_text(
-            encoding="utf-8"
-        )
+        guide = REPO_ROOT / "deploy" / "qdrant" / "GUIDE.md"
+        readme = guide.read_text(encoding="utf-8")
 
         assert "VECTOR_STORE=qdrant" in readme
         assert "memory" in readme

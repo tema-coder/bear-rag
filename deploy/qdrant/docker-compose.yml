@@ -28,7 +28,7 @@
 #
 # ВНИМАНИЕ (security-I3-T3, I-03): `docker compose config` печатает
 # QDRANT__SERVICE__API_KEY в открытом виде. Не запускать `config` с реальным
-# ключом в CI/логах и не коммитить его вывод — см. deploy/qdrant/README.md.
+# ключом в CI/логах и не коммитить его вывод — см. deploy/qdrant/GUIDE.md.
 # =============================================================================
 services:
   qdrant:
@@ -43,7 +43,7 @@ services:
       # коллекций и запись своих точек без аутентификации.
       #
       # Внешний доступ — только осознанно: задать QDRANT_HOST_BIND=0.0.0.0
-      # (в окружении/корневом `.env`, см. deploy/qdrant/README.md) И непустой
+      # (в окружении/корневом `.env`, см. deploy/qdrant/GUIDE.md) И непустой
       # QDRANT_API_KEY, И TLS-терминацию на прокси. Если ключ пуст, а bind не
       # loopback, `deploy/scripts/qdrant.sh up` печатает предупреждение.
       - "${QDRANT_HOST_BIND:-127.0.0.1}:6333:6333"

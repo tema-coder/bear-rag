@@ -24,6 +24,7 @@ def test_memory_bundle_has_all_ports() -> None:
         SpaceMembershipRepository,
         SpaceRepository,
         SpaceRetrievalConfigRepository,
+        StoredObjectRepository,
         TenantRepository,
         UserRepository,
     )
@@ -37,3 +38,4 @@ def test_memory_bundle_has_all_ports() -> None:
     assert isinstance(repos.job, IngestionJobRepository)
     assert isinstance(repos.chunk, ChunkRepository)
     assert isinstance(repos.retrieval_config, SpaceRetrievalConfigRepository)
+    assert isinstance(repos.object, StoredObjectRepository)

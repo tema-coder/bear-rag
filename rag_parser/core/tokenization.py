@@ -6,7 +6,7 @@
 ``SPARSE_PROVIDER=lexical``), поэтому здесь:
 
 * BPE-файл вендорен рядом с пакетом
-  (``chunkers/data/tiktoken/<sha1(url)>``, см. ``README.md``);
+  (``chunkers/data/tiktoken/<sha1(url)>``, см. ``NOTICE.md``);
 * :func:`ensure_encoding` по умолчанию **никогда** не ходит в сеть: если
   файла кэша нет ни в ``TIKTOKEN_CACHE_DIR``, ни в ``DATA_GYM_CACHE_DIR``,
   ни в вендоренном каталоге, поднимается

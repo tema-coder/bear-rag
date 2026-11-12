@@ -1163,5 +1163,6 @@ top-k детей виден отдельно.
 - ADR-015: `docs/ADR/ADR-015-parent-child-after-rerank.md`
 - ADR-016: `docs/ADR/ADR-016-search-trace-diagnostics.md`
 - ADR-017: `docs/ADR/ADR-017-async-bear-and-adapters.md`
-- `bear/README.md`, `stand/README.md`
+- `README.md` (корневой: стенд, прод-срез, этапы, готовность)
+- `rag_parser/GUIDE.md`, `deploy/qdrant/GUIDE.md`
 - `deploy/bear/.env.example`
