@@ -94,7 +94,7 @@ flowchart LR
 
 ## Быстрый старт
 
-### Стенд без тяжёлых моделей
+### Стенд на stub-моделях
 
 ```bash
 git clone git@github.com:tema-coder/RAG_VERSION_1.git
@@ -111,6 +111,8 @@ BEAR_DENSE_MODEL_ID=stub BEAR_SPARSE_MODEL_ID=lexical streamlit run stand/app.py
 
 Откройте `http://localhost:8501`, загрузите документ на **Upload**, проверьте
 чанки на **Chunking**, постройте индекс на **Index** и задайте запрос на **Chat**.
+На странице **Chat** снимите галочку «Реранк»: stub- и lexical-модели не
+используют реранкер.
 
 ### Полный ML-стек
 
