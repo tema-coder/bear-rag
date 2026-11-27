@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="280" viewBox="0 0 1280 280" fill="none" role="img" aria-label="BEAR RAG — end-to-end RAG platform">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1280" y2="280" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#0B1020"/>
+      <stop offset="1" stop-color="#17123A"/>
+    </linearGradient>
+    <linearGradient id="title" x1="80" y1="80" x2="520" y2="150" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#C4B5FD"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="80" y1="0" x2="380" y2="0" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#22D3EE"/>
+      <stop offset="0.55" stop-color="#818CF8"/>
+      <stop offset="1" stop-color="#E879F9"/>
+    </linearGradient>
+    <radialGradient id="glowCyan" cx="0" cy="0" r="1" gradientTransform="translate(1060 0) rotate(125) scale(420 300)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#22D3EE" stop-opacity="0.30"/>
+      <stop offset="1" stop-color="#22D3EE" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowViolet" cx="0" cy="0" r="1" gradientTransform="translate(120 300) rotate(-40) scale(460 340)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#8B5CF6" stop-opacity="0.30"/>
+      <stop offset="1" stop-color="#8B5CF6" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" stroke="#FFFFFF" stroke-opacity="0.045"/>
+    </pattern>
+  </defs>
+
+  <rect width="1280" height="280" fill="url(#bg)"/>
+  <rect width="1280" height="280" fill="url(#grid)"/>
+  <rect width="1280" height="280" fill="url(#glowCyan)"/>
+  <rect width="1280" height="280" fill="url(#glowViolet)"/>
+
+  <circle cx="1180" cy="280" r="150" stroke="#22D3EE" stroke-opacity="0.10"/>
+  <circle cx="1180" cy="280" r="194" stroke="#E879F9" stroke-opacity="0.07"/>
+
+  <text x="80" y="64" fill="#67E8F9" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="700" letter-spacing="4.5">END-TO-END RAG PLATFORM</text>
+
+  <text x="78" y="132" fill="url(#title)" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="64" font-weight="700">BEAR RAG</text>
+
+  <text x="82" y="168" fill="#94A3B8" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="17">Парсинг · чанкинг · гибридный поиск · выдача</text>
+
+  <rect x="80" y="188" width="160" height="4" rx="2" fill="url(#accent)"/>
+
+  <g font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="600">
+    <rect x="80" y="212" width="112" height="32" rx="16" fill="#0F172A" stroke="#22D3EE" stroke-opacity="0.5"/>
+    <text x="136" y="233" fill="#67E8F9" text-anchor="middle">17 форматов</text>
+    <rect x="202" y="212" width="132" height="32" rx="16" fill="#0F172A" stroke="#818CF8" stroke-opacity="0.5"/>
+    <text x="268" y="233" fill="#A5B4FC" text-anchor="middle">dense + sparse</text>
+    <rect x="344" y="212" width="158" height="32" rx="16" fill="#0F172A" stroke="#E879F9" stroke-opacity="0.5"/>
+    <text x="423" y="233" fill="#F0ABFC" text-anchor="middle">FastAPI + Qdrant</text>
+  </g>
+
+  <text x="820" y="82" fill="#64748B" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="3">PIPELINE</text>
+
+  <g font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="600">
+    <rect x="820" y="100" width="84" height="46" rx="12" fill="#0B1220" stroke="#22D3EE" stroke-opacity="0.5"/>
+    <text x="862" y="128" fill="#67E8F9" text-anchor="middle">PARSE</text>
+
+    <rect x="922" y="100" width="84" height="46" rx="12" fill="#0B1220" stroke="#38BDF8" stroke-opacity="0.5"/>
+    <text x="964" y="128" fill="#7DD3FC" text-anchor="middle">CHUNK</text>
+
+    <rect x="1024" y="100" width="84" height="46" rx="12" fill="#0B1220" stroke="#818CF8" stroke-opacity="0.5"/>
+    <text x="1066" y="128" fill="#A5B4FC" text-anchor="middle">INDEX</text>
+
+    <rect x="1126" y="100" width="94" height="46" rx="12" fill="#0B1220" stroke="#E879F9" stroke-opacity="0.5"/>
+    <text x="1173" y="128" fill="#F0ABFC" text-anchor="middle">SEARCH</text>
+  </g>
+
+  <g stroke="#475569" stroke-width="1.5">
+    <path d="M904 123H922"/>
+    <path d="M1006 123H1024"/>
+    <path d="M1108 123H1126"/>
+  </g>
+  <g fill="#64748B">
+    <path d="M920 119l6 4-6 4z"/>
+    <path d="M1022 119l6 4-6 4z"/>
+    <path d="M1124 119l6 4-6 4z"/>
+  </g>
+
+  <g font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#64748B">
+    <text x="820" y="182">17 extensions · tables · breadcrumb</text>
+    <text x="820" y="204">dense + sparse → RRF → rerank</text>
+    <text x="820" y="226">FastAPI · worker · Streamlit stand · eval</text>
+  </g>
+</svg>
